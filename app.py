@@ -546,8 +546,8 @@ else:
 
 
         def campo(col, etiqueta, ruta, valor, **opciones):
-            clave = f"campo_{ss.generacion}_{json.dumps(ruta)}"
-            ss.setdefault(clave, valor)
+            clave = f"lectura_{ss.generacion}_{json.dumps(ruta)}"
+            opciones["value"] = valor
             widget = (col.checkbox if isinstance(valor, bool) else
                       col.text_input if isinstance(valor, str) else col.number_input)
             widget(etiqueta, key=clave, on_change=guardar_campo,
