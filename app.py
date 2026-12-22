@@ -516,22 +516,76 @@ else:
 
         st.subheader("Lecturas")
         medidores = datos_actuales["medidores"]
-        for nombre, fila in medidores.items():
-            cols = st.columns([1.5, 1, 2, 2, 1.6, 1.4])
-            cols[0].write(nombre)
-            for col, k, etiqueta in zip(cols[1:], ("tipo", "anterior", "actual", "mant_com", "lectura_guardada"),
-                                        ("Tipo", "Anterior", "Actual", "Mant. S/", "Confirmada")):
-                valor = fila[k]
-                opciones = {}
-                if k == "tipo":
-                    valor = int(valor)
-                    opciones = dict(min_value=0, step=1)
-                elif k != "lectura_guardada":
-                    valor = float(valor)
-                    opciones = dict(format="%.2f", step=0.01)
-                    if k != "mant_com":
-                        opciones["min_value"] = 0.0
-                campo(col, etiqueta, ("medidores", nombre, k), valor, **opciones)
+        st.caption("Lecturas en kWh · Mantenimiento en soles")
+        ordenar = st.toggle("Ordenar filas", key="ordenar_filas")
+        if ordenar:
+            st.caption("Arrastra una fila hasta su nueva posición o usa las flechas. El orden se guarda al soltar.")
+            ordenar_tabla = st.components.v2.component("orden_luz", js="""
+            export default function({parentElement:p, data, setTriggerValue}) {
+              p.innerHTML = '<style>.fila{display:grid;grid-template-columns:28px minmax(95px,1fr) 1fr 1fr 34px 34px;align-items:center;gap:5px;padding:6px;border-bottom:1px solid #8996a544;font:14px system-ui;cursor:grab;user-select:none}.fila:nth-child(even){background:#8297aa10}.fila span{text-align:right}.fila b{overflow-wrap:anywhere}.fila button{color:inherit;background:transparent;border:1px solid #8996a566;border-radius:6px;cursor:pointer;height:30px}.fila button:disabled{opacity:.25}.fila:hover{background:#4498aa20}.fila.destino{box-shadow:inset 0 0 0 2px #3196a3}</style><div class="fila" style="cursor:default"><b></b><b>Medidor</b><span>Anterior</span><span>Actual</span></div>';
+              let desde = -1, enviado = false;
+              function mover(a,b) {
+                if(enviado || a<0 || b<0 || b>=data.length || a===b) return;
+                enviado=true;
+                setTriggerValue('mover',{desde:a,hasta:b});
+              }
+              data.forEach(([nombre,anterior,actual],i)=>{
+                const r=document.createElement('div'); r.className='fila'; r.draggable=true;
+                r.innerHTML='<strong>⠿</strong><b></b><span></span><span></span><button>↑</button><button>↓</button>';
+                r.children[1].textContent=nombre;
+                r.children[2].textContent=anterior.toFixed(2);
+                r.children[3].textContent=actual.toFixed(2);
+                r.querySelectorAll('button').forEach((btn,k)=>{
+                  const j=i+(k?1:-1); btn.disabled=j<0||j>=data.length;
+                  btn.title=(k?'Bajar ':'Subir ')+nombre; btn.onclick=()=>mover(i,j);
+                });
+                r.ondragstart=e=>{desde=i;e.dataTransfer.setData('text/plain',String(i));e.dataTransfer.effectAllowed='move'};
+                r.ondragover=e=>{e.preventDefault();r.classList.add('destino')};
+                r.ondragleave=()=>r.classList.remove('destino');
+                r.ondrop=e=>{e.preventDefault();r.classList.remove('destino');mover(desde,i)};
+                r.ondragend=()=>{desde=-1}; p.appendChild(r);
+              });
+            }
+            """)
+            nombres = list(medidores)
+            filas = [[n, m["anterior"], m["actual"]] for n, m in medidores.items()]
+            mov = ordenar_tabla(data=filas, key=f"orden_{revision}", on_mover_change=lambda: None).mover
+            if isinstance(mov, dict):
+                a, b = mov.get("desde"), mov.get("hasta")
+                if all(type(i) is int and 0 <= i < len(nombres) for i in (a, b)) and a != b:
+                    nombres.insert(b, nombres.pop(a))
+                    aplicar(dict(datos_actuales, medidores={n: medidores[n] for n in nombres}))
+        else:
+            st.markdown("""<style>
+            .st-key-lecturas [data-testid=stNumberInput] button{display:none}
+            .st-key-lecturas input{text-align:right;font-variant-numeric:tabular-nums;padding:6px}
+            .st-key-lecturas [data-testid=stHorizontalBlock]{align-items:center;gap:8px;padding:3px 6px;border-bottom:1px solid #8899aa33}
+            .st-key-lecturas [data-testid=stHorizontalBlock]:hover{background:#6199ad12}
+            .st-key-lecturas [data-testid=stColumn]:nth-child(4) input{background:#36a5ae12;font-weight:600}
+            .st-key-lecturas [data-testid=stCheckbox]{display:flex;justify-content:center}
+            @media(min-width:641px){.st-key-lecturas [data-testid=stWidgetLabel]{display:none}}
+            @media(max-width:640px){.st-key-lecturas [data-testid=stHorizontalBlock]:has(strong):not(:has(input)){display:none}.st-key-lecturas [data-testid=stHorizontalBlock]{border-bottom:2px solid #8297aa55}}
+            </style>""", unsafe_allow_html=True)
+            with st.container(key="lecturas", gap=None):
+                anchos = [1.8, .8, 1.55, 1.55, 1.25, 1.45]
+                for col, titulo in zip(st.columns(anchos), ["Medidor", "Tipo", "Anterior", "Actual", "Mant. (S/)", "Confirmada"]):
+                    col.markdown(f"**{titulo}**")
+                for nombre, fila in medidores.items():
+                    cols = st.columns(anchos)
+                    cols[0].write(nombre)
+                    for col, k, etiqueta in zip(cols[1:], ("tipo", "anterior", "actual", "mant_com", "lectura_guardada"),
+                                                ("Tipo", "Anterior", "Actual", "Mant. S/", "Confirmada")):
+                        valor = fila[k]
+                        opciones = {}
+                        if k == "tipo":
+                            valor = int(valor)
+                            opciones = dict(min_value=0, step=1)
+                        elif k != "lectura_guardada":
+                            valor = float(valor)
+                            opciones = dict(format="%.2f", step=0.01)
+                            if k != "mant_com":
+                                opciones["min_value"] = 0.0
+                        campo(col, etiqueta, ("medidores", nombre, k), valor, **opciones)
 
         with st.expander("Agregar, renombrar o eliminar medidores"):
             with st.form(f"alta_{ss.generacion}"):
