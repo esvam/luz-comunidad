@@ -351,6 +351,100 @@ def calcular_resultados_comunidad(state_data):
     return resultados
 
 # ==========================================
+def movimientos(d):
+    salida = {}
+    for r in calcular_resultados_comunidad(d):
+        n = r['Medidor']
+        m = d['medidores'][n]
+        pago = round(sum(p['importe'] for p in m.get('abonos', [])), 2)
+        saldo = m.get('arrastre', 0.0)
+        total = 0.0 if n == 'AGUA' else r['TOTAL']
+        pendiente = round(total + saldo - pago, 2)
+        salida[n] = {'Medidor':n, 'kWh':r['Diferencia kWh'], 'Mes S/':total, 'Previo S/':saldo,
+                     'Pagado S/':pago, 'Saldo S/':pendiente,
+                     'Lectura':'Confirmada' if m.get('lectura_guardada') else 'Pendiente',
+                     'Cobro':'Repartido' if n=='AGUA' else ('A favor' if pendiente<0 else 'Pagado' if pendiente==0 and pago else 'Sin deuda' if pendiente==0 else 'Parcial' if pago else 'Pendiente')}
+    return salida
+
+
+def resumen_mes(d):
+    tabla = movimientos(d)
+    med = d['medidores']
+    faltan = [n for n,m in med.items() if (m['tipo'] or n=='AGUA') and not m.get('lectura_guardada')]
+    kwh = sum(r['kWh'] for r in tabla.values())
+    saldo = sum(max(0, r['Saldo S/']) for r in tabla.values())
+    luz = round(sum(r['Mes S/'] - med[n]['mant_com'] for n,r in tabla.items() if n!='AGUA'), 2)
+    recibo = d.get('recibo')
+    cols = st.columns(4)
+    cols[0].metric('Consumo · kWh', f'{kwh:,.2f}')
+    cols[1].metric('Por cobrar', f'S/ {saldo:,.2f}')
+    cols[2].metric('Lecturas pendientes', len(faltan))
+    cols[3].metric('Diferencia con recibo', 'Sin recibo' if recibo is None else f'S/ {round(luz-recibo,2):,.2f}')
+    st.caption(f'Electricidad distribuida con IGV · S/ {luz:,.2f}   |   Recibo oficial · ' + ('pendiente' if recibo is None else f'S/ {recibo:,.2f}') + '   |   La diferencia excluye mantenimiento comunal, deudas y pagos. AGUA se reparte una vez.')
+    if faltan:
+        st.info('Montos provisionales. Falta confirmar ' + ', '.join(faltan))
+    if recibo is not None and abs(round(luz-recibo,2)) >= 0.01:
+        st.warning('El reparto y el recibo no coinciden. Revisa el importe, la tarifa y los cargos antes de cerrar.')
+    if d.get('meses'):
+        anterior = d['meses'][-1]['medidores']
+        for n,r in tabla.items():
+            m = med[n]
+            previo = anterior.get(n)
+            if previo and (m['actual'] or m['lectura_guardada']):
+                base = previo['actual'] - previo['anterior']
+                if base > 0 and abs(r['kWh']-base) >= max(10, base*0.5):
+                    st.warning(f"{n} · {r['kWh']:.2f} kWh frente a {base:.2f} kWh del mes anterior. Verifica la lectura.")
+    return tabla
+
+
+def recibo_pdf(d,n):
+    from PIL import ImageDraw, ImageFont
+    hoja = Image.new('RGB',(1240,1754),'white')
+    lienzo = ImageDraw.Draw(hoja)
+    def texto(x,y,s,t=30,c='#19364B',bold=False):
+        try:
+            fuente = ImageFont.truetype('DejaVuSans-Bold.ttf' if bold else 'DejaVuSans.ttf',t)
+        except OSError:
+            fuente = ImageFont.load_default(size=t)
+        lienzo.text((x,y),str(s),font=fuente,fill=c)
+    lienzo.rectangle((0,0,1240,268),fill='#15394B')
+    texto(80,54,'COMUNIDAD LORENIA     /     ELECTRICIDAD',28,'#9BE2D0',True)
+    texto(80,114,n[:32],48,'white',True)
+    texto(80,196,d['periodo'][:46],30,'white')
+    r = movimientos(d)[n]
+    detalle = next(a['Detalle_Completo'] for a in calcular_resultados_comunidad(d) if a['Medidor']==n)
+    texto(80,310,'Detalle de consumo',36,bold=True)
+    texto(780,320,"S/ %.4f por kWh" % d['precio_unitario'],26)
+    y=390
+    for i,(concepto,valor) in enumerate(detalle.items()):
+        if i%2==0:
+            lienzo.rectangle((72,y-7,1168,y+47),fill='#F0F6F7')
+        texto(92,y,concepto,27,bold=concepto=='TOTAL')
+        texto(824,y,('' if i<3 else 'S/ ') + f'{valor:,.2f}',27,bold=concepto=='TOTAL')
+        y+=59
+    for label,k in [('Saldo anterior','Previo S/'),('Pagos registrados','Pagado S/'),('Saldo del medidor','Saldo S/')]:
+        texto(92,y,label,30,bold=True)
+        texto(824,y,"S/ {:,.2f}".format(r[k]),30,'#006D65',True)
+        y+=65
+    provisional = any(not m.get('lectura_guardada') for k,m in d['medidores'].items() if m['tipo'] or k=='AGUA')
+    texto(80,1510,'PROVISIONAL · Faltan lecturas' if provisional else 'Resumen interno de consumo',30,'#006D65',True)
+    texto(80,1580,'Emitido el ' + fecha_lima() + ' · Lima',24)
+    texto(80,1630,'El saldo negativo representa crédito a favor. Documento interno sin valor fiscal.',23)
+    archivo=io.BytesIO()
+    hoja.save(archivo,format='PDF',resolution=150)
+    return archivo.getvalue()
+
+
+def mostrar_tabla(d, clave):
+    tabla = movimientos(d)
+    st.dataframe(pd.DataFrame(list(tabla.values())), hide_index=True, use_container_width=True)
+    opciones = [n for n in tabla if n!='AGUA']
+    if opciones:
+        elegido = st.selectbox('Medidor para el recibo', opciones, key='pdf_'+clave)
+        if st.button('Preparar recibo individual', key='crear_'+clave):
+            st.download_button('Descargar PDF', recibo_pdf(d,elegido), file_name='Luz_'+re.sub('[^A-Za-z0-9_-]','_',elegido+'_'+d['periodo'])+'.pdf', mime='application/pdf',key='desc_'+clave, on_click='ignore')
+
+
 # BARRA LATERAL
 # ==========================================
 st.sidebar.title("📌 Menú de Navegación")
@@ -371,14 +465,20 @@ if modo == "🏠 Portal del Vecino":
 
         lista_usuarios = [k for k, v in datos_actuales["medidores"].items() if v["tipo"] > 0 or k == "AGUA"]
 
-        query_params = st.query_params
-        vecino_url = query_params.get("vecino", None)
-
-        if vecino_url and vecino_url in lista_usuarios:
-            vecino_seleccionado = vecino_url
-            st.info(f"👤 Medidor asignado: **{vecino_seleccionado}**")
-        else:
-            vecino_seleccionado = st.selectbox("👤 Seleccione su Medidor / Nombre:", lista_usuarios)
+        with st.form('acceso_vecino',clear_on_submit=True):
+            codigo=st.text_input('Código personal del medidor',type='password',max_chars=32)
+            if st.form_submit_button('Consultar mi medidor'):
+                ss.huella_vecino=hashlib.sha256(codigo.strip().upper().encode()).hexdigest()
+        vecino_seleccionado=next((n for n in lista_usuarios if datos_actuales['medidores'][n].get('acceso') and datos_actuales['medidores'][n]['acceso']==ss.get('huella_vecino')),None)
+        if not vecino_seleccionado:
+            if ss.get('huella_vecino'):
+                st.error('El código no está habilitado.')
+            st.caption('Solicita tu código personal a la administración.')
+            st.stop()
+        st.subheader(vecino_seleccionado)
+        if st.button('Salir de mi medidor'):
+            ss.pop('huella_vecino',None)
+            st.rerun()
 
         if vecino_seleccionado:
             info_actual = datos_actuales["medidores"][vecino_seleccionado]
@@ -435,7 +535,13 @@ if modo == "🏠 Portal del Vecino":
                     if vecino_seleccionado != "AGUA" and not datos_actuales["medidores"].get("AGUA", {}).get("lectura_guardada", True):
                         st.warning("Monto provisional hasta confirmar el medidor de agua.")
                     titulo = "Consumo a repartir" if vecino_seleccionado == "AGUA" else "Total a pagar"
-                    st.metric(label=f"{titulo} ({datos_actuales.get('periodo', 'MES')})", value=f"S/ {datos_vecino['TOTAL']:,.2f}")
+                    if vecino_seleccionado == 'AGUA':
+                        st.metric(titulo, 'S/ {:.2f}'.format(datos_vecino['TOTAL']))
+                    else:
+                        cuenta = movimientos(datos_actuales)[vecino_seleccionado]
+                        st.metric('Saldo del medidor', 'S/ {:.2f}'.format(cuenta['Saldo S/']))
+                        st.caption('Mes S/ {:.2f} · Saldo anterior S/ {:.2f} · Abonos S/ {:.2f}'.format(cuenta['Mes S/'],cuenta['Previo S/'],cuenta['Pagado S/']))
+                        st.download_button('Descargar recibo PDF',recibo_pdf(datos_actuales,vecino_seleccionado),'recibo.pdf','application/pdf',on_click='ignore')
                     st.success("🎉 ¡Todo listo! Ya quedó registrado su consumo para este periodo. Gracias por su puntualidad.")
             else:
                 st.warning("⚠️ Confirma tu lectura actual para visualizar tu total a pagar.")
@@ -445,7 +551,7 @@ if modo == "🏠 Portal del Vecino":
 # MODO 2: PANEL DE ADMINISTRACIÓN
 # ==========================================
 else:
-    st.title("🔐 Panel de Administración - Acceso Restringido")
+    st.title("Comunidad Lorenia · Electricidad")
 
     if not st.session_state.admin_autenticado:
         st.warning("Esta sección está protegida. Por favor ingresa tu contraseña de administrador.")
@@ -498,18 +604,109 @@ else:
                 origen.pop()
                 st.rerun()
 
-        st.caption("Cada cambio válido se guarda y recalcula al pulsar Enter o salir de la celda. Para agregar una fila, empieza por el nombre.")
-        with st.form("nuevo_mes", clear_on_submit=True):
-            mes = st.text_input("Nombre del nuevo periodo").strip()
-            if st.form_submit_button("Pasar actuales a anteriores y cerrar el portal"):
-                if not mes or mes.casefold() == datos_actuales["periodo"].strip().casefold():
-                    st.error("Indica un periodo nuevo.")
-                    st.stop()
-                nuevo = copy.deepcopy(datos_actuales)
-                nuevo.update(periodo=mes, periodo_habilitado=False)
-                for m in nuevo["medidores"].values():
-                    m.update(anterior=max(m["actual"], m["anterior"]), actual=0.0, lectura_guardada=False)
-                aplicar(nuevo)
+        d = datos_actuales
+        med = d['medidores']
+        st.subheader(d['periodo'])
+        tabla = resumen_mes(d)
+        seccion = st.radio('Gestión', ['Lecturas', 'Cobros y recibos', 'Periodos', 'Accesos', 'Respaldos'], horizontal=True, label_visibility='collapsed')
+        if seccion == 'Cobros y recibos':
+            st.subheader('Conciliación del recibo general')
+            with st.form(f'oficial_{revision}'):
+                oficial=st.number_input('Total del recibo de electricidad (S/)',min_value=0.0,value=d.get('recibo'),format='%.2f')
+                if st.form_submit_button('Guardar importe oficial'):
+                    aplicar(dict(d,recibo=oficial))
+            st.subheader('Cuenta de cada medidor')
+            mostrar_tabla(d,'vigente')
+            st.subheader('Registrar un pago')
+            cuenta=st.selectbox('Medidor del pago',[n for n in med if n!='AGUA'])
+            if cuenta:
+                st.caption('Saldo actual · S/ {:,.2f}'.format(tabla[cuenta]['Saldo S/']))
+                with st.form(f'abono_{revision}_{cuenta}',clear_on_submit=True):
+                    importe=st.number_input('Importe recibido (S/)', min_value=0.0, value=None, step=0.01,format='%.2f')
+                    referencia=st.text_input('Referencia o número de operación',max_chars=90)
+                    if st.form_submit_button('Registrar pago'):
+                        pagos=med[cuenta].get('abonos',[])
+                        if not importe or not math.isfinite(importe) or round(importe,2)<=0:
+                            st.error('Indica un importe positivo.')
+                        elif referencia.strip() and any(p['referencia']==referencia.strip() for p in pagos):
+                            st.error('Ya existe un pago con esa referencia para este medidor.')
+                        else:
+                            nuevo=copy.deepcopy(d)
+                            nuevo['medidores'][cuenta].setdefault('abonos',[]).append(dict(fecha=fecha_lima(),importe=round(importe,2),referencia=referencia.strip()))
+                            aplicar(nuevo)
+                abonos=[dict(Medidor=n,**p) for n,m in med.items() for p in m.get('abonos',[])]
+                if abonos:
+                    st.dataframe(pd.DataFrame(abonos),hide_index=True)
+                else:
+                    st.caption('Todavía no hay pagos en este periodo.')
+        elif seccion == 'Accesos':
+            st.subheader('Códigos personales')
+            st.caption('Entrega cada código en privado. Se muestra una sola vez. Generar otro invalida el anterior.')
+            activos=[n for n,m in med.items() if m['tipo'] or n=='AGUA']
+            persona=st.selectbox('Medidor autorizado',activos)
+            if persona:
+                protegido=bool(med[persona].get('acceso'))
+                st.write('Acceso activo' if protegido else 'Sin código asignado')
+                if st.button('Generar código nuevo' if protegido else 'Crear código'):
+                    codigo=secrets.token_hex(8).upper()
+                    nuevo=copy.deepcopy(d)
+                    nuevo['medidores'][persona]['acceso']=hashlib.sha256(codigo.encode()).hexdigest()
+                    guardar_datos_disco(nuevo)
+                    ss.historial_undo.clear()
+                    ss.historial_redo.clear()
+                    ss.codigo_emitido=(persona,codigo)
+                    st.rerun()
+                if 'codigo_emitido' in ss:
+                    quien,codigo=ss.pop('codigo_emitido')
+                    st.success('Código de '+quien+' · cópialo antes de salir')
+                    st.code(codigo)
+                if protegido and st.button('Revocar acceso'):
+                    nuevo=copy.deepcopy(d)
+                    nuevo['medidores'][persona].pop('acceso',None)
+                    guardar_datos_disco(nuevo)
+                    ss.historial_undo.clear()
+                    ss.historial_redo.clear()
+                    st.rerun()
+            st.write('Sin código · '+(', '.join(n for n in activos if not med[n].get('acceso')) or 'Ninguno'))
+        elif seccion == 'Respaldos':
+            st.subheader('Respaldo y actividad')
+            st.success(f'Supabase · versión {revision} · {len(med)} medidores')
+            st.caption('Se conserva una versión privada por guardado. El archivo incluye los cierres, movimientos y hasta 500 cambios recientes. Las fotos se guardan por separado.')
+            st.download_button('Descargar respaldo JSON',json.dumps(d,ensure_ascii=False,indent=2).encode(),file_name=f'luz_v{revision}.json',mime='application/json', on_click='ignore')
+            if d.get('registro'):
+                st.dataframe(pd.DataFrame(d['registro'][::-1]),hide_index=True,use_container_width=True)
+            else:
+                st.info('El registro comienza con el primer cambio posterior a la migración.')
+        elif seccion == 'Periodos':
+            st.subheader('Historial mensual')
+            meses=d.get('meses',[])
+            if meses:
+                indice=st.selectbox('Periodo cerrado',list(reversed(range(len(meses)))),format_func=lambda i:meses[i]['periodo'])
+                resumen_mes(meses[indice])
+                mostrar_tabla(meses[indice],'hist_'+str(indice))
+            else:
+                st.caption('El primer cierre aparecerá aquí. No se han reconstruido meses previos.')
+            st.subheader('Cerrar el periodo actual')
+            st.write('Se archivarán las lecturas, los pagos y los cargos. Las deudas y los créditos pasarán al siguiente periodo y el portal quedará cerrado.')
+            with st.form('nuevo_mes'):
+                mes=st.text_input('Nuevo periodo, incluido el año').strip()
+                aceptar=st.checkbox('Revisé los importes y las lecturas pendientes. Confirmo el cierre.')
+                if st.form_submit_button('Archivar e iniciar periodo'):
+                    if not aceptar or not mes or mes.casefold() in [x['periodo'].strip().casefold() for x in [*meses,d]]:
+                        st.error('Confirma el cierre y usa un nombre de periodo nuevo.')
+                    else:
+                        foto_mes={k:copy.deepcopy(v) for k,v in d.items() if k not in ('meses','registro')}
+                        for m in foto_mes['medidores'].values():
+                            m.pop('acceso',None)
+                        nuevo=copy.deepcopy(d)
+                        nuevo.setdefault('meses',[]).append(foto_mes)
+                        nuevo.update(periodo=mes,periodo_habilitado=False,recibo=None)
+                        for n,m in nuevo['medidores'].items():
+                            m.update(anterior=max(m['actual'],m['anterior']),actual=0.0,lectura_guardada=False,abonos=[],arrastre=tabla[n]['Saldo S/'])
+                        aplicar(nuevo)
+        if seccion!='Lecturas':
+            st.stop()
+        st.caption('Cada campo se guarda al pulsar Enter o salir de la celda. Para abrir un nuevo mes, usa Periodos.')
 
         # Cada evento trae solo el campo editado y el valor que vio el usuario.
         def guardar_campo(clave, ruta, previo, ciclo):
@@ -660,6 +857,9 @@ else:
                         aplicar(nuevo)
                 if st.checkbox(f"Confirmo eliminar {elegido}", key=f"baja_{ss.generacion}_{elegido}") and st.button("Eliminar"):
                     nuevo = copy.deepcopy(datos_actuales)
+                    if medidores[elegido].get('abonos') or medidores[elegido].get('arrastre') or medidores[elegido].get('actual'):
+                        st.error('Este medidor tiene movimientos o una lectura activa. Revisa su cuenta antes de eliminarlo.')
+                        st.stop()
                     del nuevo["medidores"][elegido]
                     validar_reparto(nuevo)
                     aplicar(nuevo)
@@ -678,7 +878,4 @@ else:
 
         st.subheader("Resumen del periodo guardado")
         st.caption("AGUA es una referencia. Su consumo ya está distribuido entre los participantes.")
-        resumen = pd.DataFrame(calcular_resultados_comunidad(datos_actuales))
-        if not resumen.empty:
-            st.dataframe(resumen[["Medidor", "Diferencia kWh", "Consumo (S/)", "Subtotal", "TOTAL"]], use_container_width=True)
-
+        st.dataframe(pd.DataFrame(list(tabla.values())),hide_index=True,use_container_width=True)
