@@ -54,34 +54,50 @@ def vigente(estado):
 
 
 def gestionar_acceso(estado):
-    compatible = hasattr(st.components, "v2") and hasattr(st, "context")
-    if "cookie_consultada" not in estado:
-        estado.cookie_consultada = True
-        token = st.context.cookies.get(COOKIE) if compatible else None
-        if token and sesion(token):
-            estado.token_admin = token
-            estado.admin_autenticado = True
+    if not hasattr(st.components, "v2"):
+        return False
     if estado.admin_autenticado and not vigente(estado):
         estado.admin_autenticado = False
         estado.pop("token_admin", None)
         estado.cookie_pendiente = ""
-    if compatible and "cookie_pendiente" in estado:
-        token = estado.pop("cookie_pendiente")
-        escribir = st.components.v2.component("luz_cookie", js="""
-        export default function({data, setTriggerValue}) {
-            try {
-                document.cookie = data.name + "=" + data.token +
-                    "; Path=/; Secure; SameSite=Strict; Max-Age=" + data.age;
-                if (data.token && !document.cookie.split(/; */).includes(data.name + "=" + data.token))
-                    setTriggerValue("fallo", true);
-            } catch (e) { setTriggerValue("fallo", true); }
-        }
-        """)
-        escribir(data=dict(name=COOKIE, token=token, age=DURACION if token else 0),
-                 on_fallo_change=lambda: estado.update(fallo_cookie=True))
-    if estado.pop("fallo_cookie", False):
-        st.warning("El navegador no pudo guardar la sesión. Usa HTTPS y permite cookies.")
-    return compatible
+    if "cookie_pendiente" in estado or "cookie_consultada" not in estado:
+        estado.cookie_consultada = True
+        estado.orden_cookie = dict(id=uuid.uuid4().hex, token=estado.pop("cookie_pendiente", None))
+    orden = estado.get("orden_cookie")
+    if orden is None:
+        return True
+    puente = st.components.v2.component("luz_sesion", js="""
+    export default function({data, setTriggerValue}) {
+        const {id, token, name, age} = data;
+        try {
+            if (token !== null) {
+                document.cookie = name + "=" + token +
+                    "; Path=/; Secure; SameSite=Strict; Max-Age=" + (token ? age : 0);
+            }
+            const entry = document.cookie.split(";").map(s => s.trim())
+                .find(s => s.startsWith(name + "="));
+            const value = entry ? entry.slice(name.length + 1) : "";
+            setTriggerValue("respuesta", {id, value});
+        } catch (e) { setTriggerValue("respuesta", {id, error:true}); }
+    }
+    """)
+    resultado = puente(key="sesion_" + orden["id"], data=dict(orden, name=COOKIE, age=DURACION),
+                       on_respuesta_change=lambda: None)
+    respuesta = resultado.respuesta
+    if not isinstance(respuesta, dict) or respuesta.get("id") != orden["id"]:
+        st.caption("Comprobando sesión…" if orden["token"] is None else "Actualizando sesión…")
+        if st.button("Continuar sin recordar este dispositivo"):
+            estado.pop("orden_cookie", None)
+            st.rerun()
+        st.stop()
+    estado.pop("orden_cookie", None)
+    valor = respuesta.get("value", "")
+    if respuesta.get("error") or (orden["token"] is not None and valor != orden["token"]):
+        st.warning("No se pudo actualizar la cookie. Revisa los permisos del navegador.")
+    elif orden["token"] is None and valor and sesion(valor):
+        estado.token_admin = valor
+        estado.admin_autenticado = True
+    return True
 
 
 def cargar_datos_disco():
