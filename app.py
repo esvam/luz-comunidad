@@ -122,19 +122,26 @@ def nube(llave, base=None, datos=None, copias=False):
         raise OSError('Supabase no respondió. No se reemplazaron los datos.') from err
 
 
-def iniciar_base():
-    if KEY_PATH.exists():
-        return
-    # Permite reconexión tras un reinicio si el propietario configuró un secreto persistente.
+@st.cache_resource(show_spinner=False)
+def clave_configurada():
     try:
-        configurada = st.secrets.get('LUZ_ADMIN_PASSWORD')
+        valor = st.secrets.get('LUZ_ADMIN_PASSWORD')
     except FileNotFoundError:
-        configurada = None
-    if configurada and verificar_clave(configurada):
-        llave = hashlib.pbkdf2_hmac('sha256', configurada.encode(), b'luz-rnhqkzptspazutcolebs-v1', 900000).hex()
-        with tempfile.NamedTemporaryFile(mode='w', dir='.', delete=False) as archivo:
-            archivo.write(llave)
-        os.replace(archivo.name, KEY_PATH)
+        return None
+    if isinstance(valor,str) and verificar_clave(valor):
+        return hashlib.pbkdf2_hmac('sha256',valor.encode(),b'luz-rnhqkzptspazutcolebs-v1',900000).hex()
+    return None
+
+
+def iniciar_base():
+    llave=clave_configurada()
+    if llave:
+        if not KEY_PATH.exists() or KEY_PATH.read_text()!=llave:
+            with tempfile.NamedTemporaryFile(mode='w', dir='.', delete=False) as archivo:
+                archivo.write(llave)
+            os.replace(archivo.name,KEY_PATH)
+        return
+    if KEY_PATH.exists():
         return
     st.title('Luz · Conexión administrativa')
     st.info('Tras un reinicio del servidor, la administración debe reconectar el almacenamiento una vez.')
@@ -200,20 +207,163 @@ def persistir(data, revision, foto=None, nombre=''):
     evento = {'Fecha Lima':fecha_lima(),'Usuario':('Vecino · '+nombre) if nombre else 'Administración',
               'Periodo':nuevo['periodo'],'Cambio':' / '.join(cambios) or 'Orden de filas o actualización del registro', 'Versión':revision+1}
     nuevo['registro'] = (anterior.get('registro', []) + [evento])[-500:]
-    ruta = None
+    if foto is not None:
+        ident=subir_foto(foto)
+        nuevo.setdefault('fotos',[]).append(dict(id=ident,medidor=nombre,periodo=nuevo['periodo'],fecha=fecha_lima()))
+    return nube(KEY_PATH.read_text(), revision, nuevo)['ok']
+
+
+import zipfile
+
+
+def pendientes_cierre(d):
+    return [n for n,m in d['medidores'].items()
+            if (m['tipo'] or n=='AGUA') and
+            (not m.get('lectura_guardada') or m['actual'] < m['anterior'])]
+
+
+def archivo_recibos(d):
+    salida = io.BytesIO()
+    with zipfile.ZipFile(salida, 'w', compression=zipfile.ZIP_DEFLATED) as z:
+        for i,n in enumerate((n for n in d['medidores'] if n != 'AGUA'), 1):
+            seguro = re.sub('[^a-zA-Z0-9_-]', '_', n)[:64]
+            pdf = recibo_pdf(d,n)
+            if not pdf.startswith(b'%PDF'):
+                raise ValueError('Recibo inválido')
+            z.writestr(f'{i:02d}_{seguro}.pdf', pdf)
+    with zipfile.ZipFile(salida) as z:
+        if z.testzip() or len(z.namelist()) != len(d['medidores']) - int('AGUA' in d['medidores']):
+            raise ValueError('Archivo incompleto')
+    return salida.getvalue()
+
+
+def descargar_lote(d, clave):
+    cantidad = sum(n!='AGUA' for n in d['medidores'])
+    if pendientes_cierre(d):
+        st.caption('Los recibos llevarán la marca PROVISIONAL hasta confirmar todas las lecturas requeridas.')
+    if st.button(f'Preparar {cantidad} recibos en ZIP',key='lote_'+clave):
+        with st.spinner('Creando y verificando los PDF…'):
+            archivo = archivo_recibos(d)
+        periodo = re.sub('[^a-zA-Z0-9_-]', '_', d['periodo'])
+        st.download_button('Descargar todos los recibos',archivo,file_name='Luz_'+periodo+'.zip',
+                           mime='application/zip',key='zip_'+clave,on_click='ignore')
+        st.caption(f'{cantidad} PDF verificados. AGUA ya está repartida. Comparte solo el PDF de cada vecino.')
+
+
+def servicio_fotos(identificador='', contenido=None):
+    url = 'https://rnhqkzptspazutcolebs.supabase.co/functions/v1/luz-fotos'
+    if identificador:
+        if not re.fullmatch('[0-9a-f]{64}',identificador):
+            raise ValueError('Identificador incorrecto')
+        url += '?id='+identificador
+    cabeceras = {'x-luz-key':KEY_PATH.read_text(),'Content-Type':'image/jpeg'}
     try:
-        if foto is not None:
-            os.makedirs(FOTOS_DIR, exist_ok=True)
-            base = re.sub(r'[^a-zA-Z0-9_-]', '_', nombre+'_'+data['periodo'])[:65]
-            ruta = Path(FOTOS_DIR) / f'{base}_{uuid.uuid4().hex}.jpg'
-            foto.save(ruta, 'JPEG')
-        ok = nube(KEY_PATH.read_text(), revision, nuevo)['ok']
-        if ok:
-            ruta = None
-        return ok
-    finally:
-        if ruta:
-            ruta.unlink(missing_ok=True)
+        req = urllib.request.Request(url, data=contenido, headers=cabeceras)
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            datos = resp.read()
+        if contenido is None and hashlib.sha256(datos).hexdigest()!=identificador:
+            raise ValueError('Foto incompleta')
+        return datos
+    except OSError as exc:
+        raise OSError('No se pudo acceder al almacenamiento privado de fotos.') from exc
+
+
+def subir_foto(foto):
+    imagen=foto.convert('RGB')
+    imagen.thumbnail((2200,2200))
+    archivo=io.BytesIO()
+    imagen.save(archivo,format='JPEG',quality=87,optimize=True)
+    contenido=archivo.getvalue()
+    if len(contenido)>4194304:
+        raise ValueError('Foto demasiado grande')
+    identificador=hashlib.sha256(contenido).hexdigest()
+    servicio_fotos(contenido=b'')
+    servicio_fotos(identificador,contenido)
+    servicio_fotos(identificador)
+    return identificador
+
+
+def galeria(d,aplicar):
+    st.subheader('Fotos de medidores')
+    try:
+        servicio_fotos(contenido=b'')
+        st.caption('Almacenamiento privado de Supabase conectado. Cada foto se verifica al guardarse.')
+    except OSError:
+        st.warning('No se pudo verificar el almacenamiento de fotos. Reintenta antes de subir imágenes.')
+        return
+    fotos=d.get('fotos',[])
+    migradas={i.get('local') for i in fotos}
+    existentes=sorted(p for p in Path(FOTOS_DIR).glob('*') if p.is_file() and p.suffix.lower() in ('.jpg','.jpeg','.png') and p.name not in migradas)
+    if existentes and st.button(f'Importar {len(existentes)} fotos locales a Supabase'):
+        nuevo=copy.deepcopy(d)
+        try:
+            for p in existentes:
+                with Image.open(p) as img:
+                    ident=subir_foto(ImageOps.exif_transpose(img))
+                nuevo.setdefault('fotos',[]).append(dict(id=ident,local=p.name,medidor=p.stem,periodo='Archivo local',fecha=fecha_lima()))
+        except (OSError,ValueError):
+            st.error('Importación pendiente. Se conservan las fotos locales.')
+            return
+        aplicar(nuevo)
+    if not fotos:
+        st.info('No hay fotos guardadas en la nube.')
+        return
+    pos=st.selectbox('Foto para revisar',list(reversed(range(len(fotos)))),format_func=lambda i: ' · '.join(fotos[i][k] for k in ('periodo','medidor','fecha')))
+    try:
+        contenido=servicio_fotos(fotos[pos]['id'])
+        st.image(contenido,width=400)
+        st.download_button('Descargar foto',contenido,file_name='medidor_'+str(pos+1)+'.jpg',mime='image/jpeg',on_click='ignore')
+    except (OSError,ValueError):
+        st.error('No se pudo recuperar la imagen completa.')
+
+
+def tendencias(d):
+    import altair as alt
+    st.subheader('Consumo y saldos por medidor')
+    cierres = d.get('meses', [])
+    periodos = [*cierres, d]
+    tablas = [movimientos(p) for p in periodos]
+    opciones = list(dict.fromkeys(n for tabla in reversed(tablas) for n in tabla))
+    nombre = st.selectbox('Ver evolución', [None, *opciones], format_func=lambda n:n or 'Toda la comunidad')
+    filas = []
+    for i,(p,tabla) in enumerate(zip(periodos,tablas)):
+        grupo = [v for n,v in tabla.items() if nombre is None or n==nombre]
+        if not grupo:
+            continue
+        filas.append({'Periodo':p['periodo'], 'Consumo':round(sum(v['kWh'] for v in grupo),2),
+                      'Saldo':round(sum(max(0,v['Saldo S/']) for v in grupo),2),
+                      'Abonos':round(sum(v['Pagado S/'] for v in grupo),2),
+                      'Estado':'En curso' if i==len(cierres) else 'Cerrado'})
+    st.caption('Los saldos de meses cerrados muestran la deuda a la fecha de cierre. El mes en curso es provisional. No se suman saldos de meses distintos.')
+    if not cierres:
+        st.info('Solo existe el periodo actual. El primer cierre habilitará la comparación entre meses.')
+    def barras(datos,x,y,titulo,color,alto=215):
+        frame=pd.DataFrame(datos)
+        grafico=alt.Chart(frame).mark_bar(color=color,cornerRadiusTopLeft=4,cornerRadiusTopRight=4,size=28).encode(
+            x=alt.X(x+':N',sort=None,title=None,axis=alt.Axis(labelAngle=-25 if len(datos)>4 else 0)),
+            y=alt.Y(y+':Q',title=titulo,scale=alt.Scale(zero=True)),
+            tooltip=[alt.Tooltip(x+':N'),alt.Tooltip(y+':Q',format=',.2f',title=titulo)])
+        st.altair_chart(grafico.properties(height=alto),use_container_width=True)
+    izq,der=st.columns(2)
+    with izq:
+        st.markdown('**Consumo mensual**')
+        barras(filas,'Periodo','Consumo','kWh','#147F82')
+    with der:
+        st.markdown('**Saldo por cobrar**')
+        barras(filas,'Periodo','Saldo','S/','#BD7730')
+    st.dataframe(pd.DataFrame(filas).rename(columns={'Consumo':'kWh','Saldo':'Saldo S/','Abonos':'Pagado S/'}),hide_index=True,use_container_width=True)
+    st.subheader('Saldos por vecino')
+    st.caption('El saldo vencido se estima descontando los abonos primero de la deuda anterior. Los cargos de este periodo aún no se consideran vencidos.')
+    detalle=[]
+    for n,r in tablas[-1].items():
+        if n=='AGUA':
+            continue
+        vencido=round(max(0.0,min(r['Saldo S/'],r['Previo S/']-r['Pagado S/'])),2)
+        detalle.append({'Medidor':n,'Vencido':vencido,'Pendiente':max(0,r['Saldo S/']),'Consumo':r['kWh']})
+    detalle.sort(key=lambda x:(-x['Vencido'],-x['Pendiente']))
+    if detalle:
+        barras(detalle,'Medidor','Vencido','Vencido (S/)','#B54C44')
+        st.dataframe(pd.DataFrame(detalle).rename(columns={'Vencido':'Vencido S/','Pendiente':'Pendiente S/','Consumo':'kWh'}),hide_index=True,use_container_width=True)
 
 
 iniciar_base()
@@ -223,7 +373,7 @@ def guardar_datos_disco(data, foto=None, nombre=""):
     try:
         ok = persistir(data, st.session_state.revision, foto, nombre)
     except (OSError, ValueError, sqlite3.Error):
-        st.error("No se pudo guardar. Revisa el archivo y los permisos del servidor.")
+        st.error("No se guardó el cambio. Comprueba la conexión y, si adjuntaste una foto, vuelve a intentarlo.")
         st.stop()
     if not ok:
         st.error("Otra sesión guardó cambios. Recarga la página y revisa los datos antes de confirmar.")
@@ -624,7 +774,7 @@ else:
         med = d['medidores']
         st.subheader(d['periodo'])
         tabla = resumen_mes(d)
-        seccion = st.radio('Gestión', ['Lecturas', 'Cobros y recibos', 'Periodos', 'Accesos', 'Respaldos'], horizontal=True, label_visibility='collapsed')
+        seccion = st.radio('Gestión', ['Lecturas', 'Cobros y recibos', 'Periodos', 'Gráficos', 'Fotos', 'Accesos', 'Respaldos'], horizontal=True, label_visibility='collapsed')
         if seccion == 'Cobros y recibos':
             st.subheader('Conciliación del recibo general')
             with st.form(f'oficial_{revision}'):
@@ -633,6 +783,7 @@ else:
                     aplicar(dict(d,recibo=oficial))
             st.subheader('Cuenta de cada medidor')
             mostrar_tabla(d,'vigente')
+            descargar_lote(d,'vigente')
             st.subheader('Registrar un pago')
             cuenta=st.selectbox('Medidor del pago',[n for n in med if n!='AGUA'])
             if cuenta:
@@ -655,6 +806,10 @@ else:
                     st.dataframe(pd.DataFrame(abonos),hide_index=True)
                 else:
                     st.caption('Todavía no hay pagos en este periodo.')
+        elif seccion == 'Gráficos':
+            tendencias(d)
+        elif seccion == 'Fotos':
+            galeria(d,aplicar)
         elif seccion == 'Accesos':
             st.subheader('Códigos personales')
             st.caption('Entrega cada código en privado. Se muestra una sola vez. Generar otro invalida el anterior.')
@@ -686,8 +841,12 @@ else:
             st.write('Sin código · '+(', '.join(n for n in activos if not med[n].get('acceso')) or 'Ninguno'))
         elif seccion == 'Respaldos':
             st.subheader('Respaldo y actividad')
+            if clave_configurada():
+                st.caption('Reconexión automática verificada · Streamlit Secrets')
+            else:
+                st.warning('Reconexión manual. Revisa LUZ_ADMIN_PASSWORD en Streamlit Secrets.')
             st.success(f'Supabase · versión {revision} · {len(med)} medidores')
-            st.caption('Se conserva una versión privada por guardado. El archivo incluye los cierres, movimientos y hasta 500 cambios recientes. Las fotos se guardan por separado.')
+            st.caption('Se conserva una versión privada por guardado. El archivo incluye los cierres, movimientos y hasta 500 cambios recientes. Las imágenes se conservan en Supabase Storage y el JSON contiene sus referencias.')
             st.download_button('Descargar respaldo JSON',json.dumps(d,ensure_ascii=False,indent=2).encode(),file_name=f'luz_v{revision}.json',mime='application/json', on_click='ignore')
             st.subheader('Versiones anteriores')
             st.caption('Vista previa sin cambios. Una restauración crea una versión nueva, cierra el portal y conserva solo los accesos vigentes de medidores coincidentes.')
@@ -728,18 +887,25 @@ else:
                 indice=st.selectbox('Periodo cerrado',list(reversed(range(len(meses)))),format_func=lambda i:meses[i]['periodo'])
                 resumen_mes(meses[indice])
                 mostrar_tabla(meses[indice],'hist_'+str(indice))
+                descargar_lote(meses[indice],'hist_'+str(indice))
             else:
                 st.caption('El primer cierre aparecerá aquí. No se han reconstruido meses previos.')
             st.subheader('Cerrar el periodo actual')
             st.write('Se archivarán las lecturas, los pagos y los cargos. Las deudas y los créditos pasarán al siguiente periodo y el portal quedará cerrado.')
-            with st.form('nuevo_mes'):
+            pendientes=pendientes_cierre(d)
+            if pendientes:
+                st.warning('Cierre bloqueado. Confirma las lecturas de ' + ', '.join(pendientes) + ' en Lecturas.')
+            with st.form(f'nuevo_mes_{revision}'):
                 mes=st.text_input('Nuevo periodo, incluido el año').strip()
-                aceptar=st.checkbox('Revisé los importes y las lecturas pendientes. Confirmo el cierre.')
-                if st.form_submit_button('Archivar e iniciar periodo'):
+                aceptar=st.checkbox('Revisé los importes y confirmé todas las lecturas requeridas.')
+                if st.form_submit_button('Archivar e iniciar periodo', disabled=bool(pendientes)):
+                    if pendientes_cierre(d):
+                        st.error('Aún faltan lecturas.')
+                        st.stop()
                     if not aceptar or not mes or mes.casefold() in [x['periodo'].strip().casefold() for x in [*meses,d]]:
                         st.error('Confirma el cierre y usa un nombre de periodo nuevo.')
                     else:
-                        foto_mes={k:copy.deepcopy(v) for k,v in d.items() if k not in ('meses','registro')}
+                        foto_mes={k:copy.deepcopy(v) for k,v in d.items() if k not in ('meses','registro','fotos')}
                         for m in foto_mes['medidores'].values():
                             m.pop('acceso',None)
                         nuevo=copy.deepcopy(d)
@@ -907,18 +1073,6 @@ else:
                     del nuevo["medidores"][elegido]
                     validar_reparto(nuevo)
                     aplicar(nuevo)
-
-        if os.path.exists(FOTOS_DIR):
-            archivos_fotos = sorted(f for f in os.listdir(FOTOS_DIR) if f.lower().endswith((".jpg", ".png", ".jpeg")))
-            if archivos_fotos:
-                with st.expander(f"📁 Ver Registro de Fotos de Medidores ({len(archivos_fotos)} imágenes guardadas)"):
-                    foto_seleccionada = st.selectbox("Seleccione una foto para auditar:", archivos_fotos)
-                    if foto_seleccionada:
-                        ruta_mostrar = os.path.join(FOTOS_DIR, foto_seleccionada)
-                        st.image(ruta_mostrar, caption=foto_seleccionada, width=400)
-            else:
-                st.info("Aún no hay fotos registradas en este periodo.")
-
 
         st.subheader("Resumen del periodo guardado")
         st.caption("AGUA es una referencia. Su consumo ya está distribuido entre los participantes.")
