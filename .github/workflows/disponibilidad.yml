@@ -1,0 +1,65 @@
+name: Disponibilidad de Luz Comunidad
+on:
+  schedule:
+    - cron: '23 3,9,15,21 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/disponibilidad.yml', 'app.py']
+permissions: {}
+concurrency:
+  group: verificar-luz
+  cancel-in-progress: false
+jobs:
+  portal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Preparar navegador
+        run: |
+          python3 -m venv /tmp/monitor
+          /tmp/monitor/bin/pip install --quiet playwright==1.55.0
+      - name: Abrir Streamlit y comprobar la lectura del periodo en Supabase
+        shell: /tmp/monitor/bin/python {0}
+        run: |
+          import time
+          from playwright.sync_api import sync_playwright, Error
+
+          url = 'https://luz-comunidad-ta3j7rjuwappctabpziw8nm.streamlit.app/'
+          with sync_playwright() as p:
+              browser = p.chromium.launch(channel='chrome', headless=True)
+              for intento in range(3):
+                  page = browser.new_page()
+                  try:
+                      page.goto(url, wait_until='domcontentloaded', timeout=45000)
+                      limite = time.monotonic() + 65
+                      activado = False
+                      while time.monotonic() < limite:
+                          for frame in page.frames:
+                              if not frame.url.startswith(url):
+                                  continue
+                              if frame.get_by_text('Conectar y verificar', exact=True).first.is_visible():
+                                  raise SystemExit('Se requiere reconectar el almacenamiento en el panel de Streamlit.')
+                              # El portal muestra el periodo solo tras leer la version guardada en PostgreSQL.
+                              if (frame.get_by_text('Periodo Actual:', exact=True).first.is_visible()
+                                  and frame.get_by_role('heading', name='Registro de lectura del medidor').first.is_visible()
+                                  and frame.locator('code').first.is_visible()):
+                                  print('OK: Streamlit cargo el portal y obtuvo el periodo de Supabase.')
+                                  browser.close()
+                                  raise SystemExit(0)
+                              despertar = frame.get_by_text('Yes, get this app back up!', exact=True).first
+                              if not activado and despertar.is_visible():
+                                  despertar.click(timeout=5000)
+                                  activado = True
+                                  print('Se solicito reactivar Streamlit.')
+                          time.sleep(2)
+                  except Error:
+                      print('Interrupcion al cargar el portal.')
+                  finally:
+                      if browser.is_connected():
+                          page.close()
+                  print('Sin confirmacion, intento', intento + 1)
+                  if intento < 2:
+                      time.sleep(10)
+              browser.close()
+              raise SystemExit('No se pudo confirmar el servicio. Revisar Streamlit y Supabase.')
