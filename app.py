@@ -1,4 +1,8 @@
 import os
+import time
+import secrets
+import hashlib
+from contextlib import closing
 import json
 import pandas as pd
 import streamlit as st
@@ -10,23 +14,74 @@ import uuid
 import sqlite3
 from PIL import Image, ImageOps
 
-st.set_page_config(page_title="Sistema de Luz - Comunidad con IA", layout="wide")
+st.set_page_config(page_title="Sistema de Luz - Comunidad", layout="wide")
 DB_FILE = "luz_config_actual.json"
 FOTOS_DIR = "fotos_medidores"
 
 
-def config(key):
-    if os.getenv(key):
-        return os.getenv(key)
-    try:
-        return st.secrets.get(key)
-    except FileNotFoundError:
-        return None
+def verificar_clave(clave):
+    import hashlib
+    import hmac
+    calculado = hashlib.pbkdf2_hmac("sha256", clave.encode(), bytes.fromhex("4c2d40029b1e8a89fc2571c4fcd90897"), 600000)
+    return hmac.compare_digest(calculado, bytes.fromhex("f95ee2fbaf5c107b46baa51ea4ddb007b90ae061424f97a1a09789b930121185"))
 
 
-ADMIN_PASSWORD = config("ADMIN_PASSWORD")
-GEMINI_API_KEY = config("GEMINI_API_KEY")
-GEMINI_MODEL = config("GEMINI_MODEL")
+COOKIE = "__Host-luz_admin"
+DURACION = 30 * 86400
+
+
+def sesion(token, accion="validar"):
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{64}", token):
+        return False
+    huella = hashlib.sha256(token.encode()).hexdigest()
+    ahora = int(time.time())
+    with closing(sqlite3.connect(DB_FILE + ".sessions.sqlite3")) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS sesiones (id TEXT PRIMARY KEY, vence INTEGER)")
+        if accion == "crear":
+            db.execute("DELETE FROM sesiones WHERE vence <= ?", (ahora,))
+            db.execute("INSERT INTO sesiones VALUES (?, ?)", (huella, ahora + DURACION))
+        elif accion == "revocar":
+            db.execute("DELETE FROM sesiones WHERE id = ?", (huella,))
+        else:
+            return bool(db.execute("SELECT 1 FROM sesiones WHERE id=? AND vence>?",
+                                   (huella, ahora)).fetchone())
+    return True
+
+
+def vigente(estado):
+    token = estado.get("token_admin")
+    return estado.get("admin_autenticado", False) and (token is None or sesion(token))
+
+
+def gestionar_acceso(estado):
+    compatible = hasattr(st.components, "v2") and hasattr(st, "context")
+    if "cookie_consultada" not in estado:
+        estado.cookie_consultada = True
+        token = st.context.cookies.get(COOKIE) if compatible else None
+        if token and sesion(token):
+            estado.token_admin = token
+            estado.admin_autenticado = True
+    if estado.admin_autenticado and not vigente(estado):
+        estado.admin_autenticado = False
+        estado.pop("token_admin", None)
+        estado.cookie_pendiente = ""
+    if compatible and "cookie_pendiente" in estado:
+        token = estado.pop("cookie_pendiente")
+        escribir = st.components.v2.component("luz_cookie", js="""
+        export default function({data, setTriggerValue}) {
+            try {
+                document.cookie = data.name + "=" + data.token +
+                    "; Path=/; Secure; SameSite=Strict; Max-Age=" + data.age;
+                if (data.token && !document.cookie.split(/; */).includes(data.name + "=" + data.token))
+                    setTriggerValue("fallo", true);
+            } catch (e) { setTriggerValue("fallo", true); }
+        }
+        """)
+        escribir(data=dict(name=COOKIE, token=token, age=DURACION if token else 0),
+                 on_fallo_change=lambda: estado.update(fallo_cookie=True))
+    if estado.pop("fallo_cookie", False):
+        st.warning("El navegador no pudo guardar la sesión. Usa HTTPS y permite cookies.")
+    return compatible
 
 
 def cargar_datos_disco():
@@ -136,6 +191,7 @@ except (OSError, ValueError):
 
 ss = st.session_state
 ss.setdefault("admin_autenticado", False)
+puede_recordar = gestionar_acceso(ss)
 ss.setdefault("historial_undo", [])
 ss.setdefault("historial_redo", [])
 ss.setdefault("generacion", 0)
@@ -230,40 +286,24 @@ def calcular_resultados_comunidad(state_data):
         })
     return resultados
 
-# Función de IA para extraer número con Gemini
-def extraer_lectura_con_ia(imagen_pil):
-    try:
-        from google import genai
-        client = genai.Client(api_key=GEMINI_API_KEY)
-        prompt = "Analiza esta foto de un medidor eléctrico y extrae únicamente el número que marca el contador (incluyendo decimales si los hubiera). Responde solo con el número en formato decimal (ejemplo: 3543.50), sin texto adicional."
-        response = client.models.generate_content(model=GEMINI_MODEL, contents=[prompt, imagen_pil])
-        texto_limpio = response.text.strip().replace(",", ".")
-        import re
-        match = re.fullmatch(r'\d+(\.\d+)?', texto_limpio)
-        if match and math.isfinite(float(match.group())):
-            return float(match.group())
-        return None
-    except Exception:
-        return None
-
 # ==========================================
 # BARRA LATERAL
 # ==========================================
 st.sidebar.title("📌 Menú de Navegación")
-modo = st.sidebar.radio("Seleccione la sección:", ["🏠 Portal del Vecino con IA", "🔐 Panel de Administración"])
+modo = st.sidebar.radio("Seleccione la sección:", ["🏠 Portal del Vecino", "🔐 Panel de Administración"])
 
 
 # ==========================================
-# MODO 1: PORTAL DEL VECINO (CON FOTO E IA)
+# MODO 1: PORTAL DEL VECINO (CON FOTO OPCIONAL)
 # ==========================================
-if modo == "🏠 Portal del Vecino con IA":
-    st.title("🤖 Portal de Lectura Inteligente - Vecinos")
+if modo == "🏠 Portal del Vecino":
+    st.title("Registro de lectura del medidor")
     st.markdown(f"**Periodo Actual:** `{datos_actuales.get('periodo', 'MES ACTUAL')}`")
 
     if not datos_actuales.get("periodo_habilitado", False):
         st.warning("⏳ El periodo actual **aún no ha sido habilitado** por la administración. Por favor espere a que se habiliten los registros.")
     else:
-        st.success("🟢 El periodo de registro se encuentra **Habilitado**. Toma una foto de tu medidor o ingresa tu número.")
+        st.success("🟢 El periodo de registro se encuentra **Habilitado**. Ingresa la lectura manualmente. Puedes adjuntar una foto como respaldo.")
 
         lista_usuarios = [k for k, v in datos_actuales["medidores"].items() if v["tipo"] > 0 or k == "AGUA"]
 
@@ -281,7 +321,7 @@ if modo == "🏠 Portal del Vecino con IA":
             lectura_anterior = float(info_actual['anterior'])
 
             st.markdown("---")
-            st.markdown("### 📸 Subir o Tomar Foto del Medidor (IA)")
+            st.markdown("### 📸 Foto del medidor (opcional)")
             clave = f"{revision}_{vecino_seleccionado}"
             foto_medidor = st.file_uploader("Foto opcional", type=["jpg", "jpeg", "png"], key="foto_"+clave)
             imagen = None
@@ -295,23 +335,11 @@ if modo == "🏠 Portal del Vecino con IA":
                     st.error("Imagen inválida o demasiado grande. Retírala o prueba otra.")
                     st.stop()
                 st.image(imagen, caption="Foto de tu medidor", width=300)
-                if not GEMINI_API_KEY or not GEMINI_MODEL:
-                    st.error("⚠️ Configura GEMINI_API_KEY y GEMINI_MODEL para usar IA. Ingrese el valor manualmente abajo.")
-                else:
-                    if st.button("✨ Extraer número con Inteligencia Artificial"):
-                        with st.spinner("Leyendo medidor con IA..."):
-                            lectura_ia = extraer_lectura_con_ia(imagen)
-                            if lectura_ia is not None:
-                                st.success(f"¡IA detectó la lectura: **{lectura_ia}**!")
-                                ss["valor_"+clave] = lectura_ia
-                            else:
-                                st.error("No se pudo leer claramente el número. Por favor ingrésalo manualmente.")
-
             st.markdown("### 🔢 Confirmación de Lectura")
             with st.form("form_lectura_vecino"):
 
                 nueva_lectura = st.number_input(
-                    "Confirme o ingrese su Lectura Actual (kWh):",
+                    "Ingrese su Lectura Actual (kWh):",
                     value=None, key="valor_"+clave,
                     format="%.2f",
                     placeholder="Ej: 3543.50"
@@ -355,17 +383,22 @@ if modo == "🏠 Portal del Vecino con IA":
 else:
     st.title("🔐 Panel de Administración - Acceso Restringido")
 
-    if not ADMIN_PASSWORD:
-        st.error("Configura ADMIN_PASSWORD en el servidor para activar la administración.")
-        st.stop()
     if not st.session_state.admin_autenticado:
         st.warning("Esta sección está protegida. Por favor ingresa tu contraseña de administrador.")
         with st.form("form_login_admin"):
             password_ingresada = st.text_input("Contraseña de Administrador:", type="password")
+            recordar = st.checkbox("Recordarme en este dispositivo durante 30 días", disabled=not puede_recordar)
+            if not puede_recordar:
+                st.caption("Para recordar la sesión, actualiza Streamlit a una versión con componentes v2.")
             btn_login = st.form_submit_button("Ingresar al Panel")
 
             if btn_login:
-                if password_ingresada == ADMIN_PASSWORD:
+                if verificar_clave(password_ingresada):
+                    if recordar:
+                        token = secrets.token_hex(32)
+                        sesion(token, "crear")
+                        ss.token_admin = token
+                        ss.cookie_pendiente = token
                     st.session_state.admin_autenticado = True
                     st.success("¡Acceso concedido!")
                     st.rerun()
@@ -373,6 +406,13 @@ else:
                     st.error("Contraseña incorrecta. Acceso denegado.")
     else:
         if st.sidebar.button("🔒 Cerrar Sesión Admin"):
+            token = ss.get("token_admin")
+            if token:
+                sesion(token, "revocar")
+                ss.pop("token_admin", None)
+            ss.cookie_pendiente = ""
+            ss.historial_undo.clear()
+            ss.historial_redo.clear()
             st.session_state.admin_autenticado = False
             st.rerun()
 
@@ -410,7 +450,7 @@ else:
         # Cada evento trae solo el campo editado y el valor que vio el usuario.
         def guardar_campo(clave, ruta, previo, ciclo):
             estado = st.session_state
-            if not estado.admin_autenticado:
+            if not vigente(estado):
                 return
             valor = estado[clave]
             estado.pop("aviso", None)
