@@ -100,59 +100,107 @@ def gestionar_acceso(estado):
     return True
 
 
-def cargar_datos_disco():
-    if os.path.exists(DB_FILE):
-        with open(DB_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {
-        "periodo": "SEPTIEMBRE 2026",
-        "precio_unitario": 0.618,
-        "periodo_habilitado": False,
-        "cargos_fijos_globales": {"CF": 2.26, "MANT": 1.74, "AP": 60.48, "ER": 12.36, "Afianza": 0},
-        "medidores": {
-            "SOM": {"tipo": 1, "anterior": 0.0, "actual": 0.0, "lectura_guardada": False, "mant_com": 0.0},
-            "CIRILO": {"tipo": 0, "anterior": 678.21, "actual": 678.21, "lectura_guardada": False, "mant_com": 0.0},
-            "AGUA": {"tipo": 0, "anterior": 27420.7, "actual": 27548.3, "lectura_guardada": False, "mant_com": 0.0},
-            "MARCO": {"tipo": 2, "anterior": 20468.5, "actual": 20515.3, "lectura_guardada": False, "mant_com": 0.0},
-            "CLAUDIA": {"tipo": 0, "anterior": 21515.0, "actual": 21515.0, "lectura_guardada": False, "mant_com": 0.0},
-            "CHATO": {"tipo": 2, "anterior": 31023.5, "actual": 31222.33, "lectura_guardada": False, "mant_com": 0.0},
-            "LILIANA": {"tipo": 2, "anterior": 9129.8, "actual": 9129.8, "lectura_guardada": False, "mant_com": 0.0},
-            "HELGA": {"tipo": 1, "anterior": 1404.4, "actual": 1404.4, "lectura_guardada": False, "mant_com": 100.0},
-            "BRAN": {"tipo": 0, "anterior": 6810.7, "actual": 6810.7, "lectura_guardada": False, "mant_com": 0.0},
-            "SIU": {"tipo": 1, "anterior": 0.0, "actual": 18.57, "lectura_guardada": False, "mant_com": 0.0},
-            "EZE": {"tipo": 1, "anterior": 3414.6, "actual": 3543.5, "lectura_guardada": False, "mant_com": 0.0},
-            "QUINTA": {"tipo": 1, "anterior": 1916.79, "actual": 1936.03, "lectura_guardada": False, "mant_com": 0.0},
-            "SONIA": {"tipo": 1, "anterior": 6859.2, "actual": 6889.4, "lectura_guardada": False, "mant_com": 0.0}
-        }
-    }
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+import urllib.request
+import io
 
-def persistir(data, revision, foto=None, nombre=""):
-    # Serializa las escrituras de procesos que comparten el mismo disco.
-    db = sqlite3.connect(DB_FILE + ".lock")
-    tmp = ruta = None
+KEY_PATH = Path('.luz_private_key')
+
+
+def nube(llave, base=None, datos=None):
+    args = dict(llave=llave, base=base, contenido=None if datos is None else json.dumps(datos, ensure_ascii=False, allow_nan=False))
+    req = urllib.request.Request('https://rnhqkzptspazutcolebs.supabase.co/rest/v1/rpc/luz_estado',
+        data=json.dumps(args).encode(), headers={'Content-Type':'application/json', 'apikey':'sb_publishable_FJhaEvArgMNdSkjPoNggqg_WFxKgAjO'})
     try:
-        db.execute("BEGIN IMMEDIATE")
-        if cargar_datos_disco().get("_revision", 0) != revision:
-            return False
-        nuevo = dict(data, _revision=revision + 1)
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=".", delete=False) as f:
-            tmp = f.name
-            json.dump(nuevo, f, indent=4, ensure_ascii=False, allow_nan=False)
-            f.flush()
-            os.fsync(f.fileno())
+        with urllib.request.urlopen(req, timeout=15) as response:
+            return json.load(response)
+    except (OSError, ValueError) as err:
+        raise OSError('Supabase no respondió. No se reemplazaron los datos.') from err
+
+
+def iniciar_base():
+    if KEY_PATH.exists():
+        return
+    st.title('Luz · Conexión administrativa')
+    st.info('Tras un reinicio del servidor, la administración debe reconectar el almacenamiento una vez.')
+    with st.form('conectar', clear_on_submit=True):
+        clave = st.text_input('Clave de administración', type='password')
+        conectar = st.form_submit_button('Conectar y verificar')
+    if conectar:
+        if not verificar_clave(clave):
+            st.error('Clave incorrecta.')
+            st.stop()
+        llave = hashlib.pbkdf2_hmac('sha256', clave.encode(), b'luz-rnhqkzptspazutcolebs-v1', 900000).hex()
+        try:
+            remoto = nube(llave)['datos']
+            if remoto is None:
+                if not os.path.isfile(DB_FILE):
+                    st.error('No existe archivo local para importar. Se detuvo la inicialización.')
+                    st.stop()
+                local = json.loads(Path(DB_FILE).read_text(encoding='utf8'))
+                local.setdefault('_revision', 0)
+                if not local.get('medidores') or not nube(llave, None, local)['ok'] or json.loads(nube(llave)['datos']) != local:
+                    st.error('No se pudo verificar el respaldo inicial.')
+                    st.stop()
+            with tempfile.NamedTemporaryFile(mode='w', dir='.', delete=False) as archivo:
+                archivo.write(llave)
+            os.replace(archivo.name, KEY_PATH)
+            st.rerun()
+        except (OSError, ValueError, KeyError):
+            st.error('Sin conexión verificada. El archivo original se conserva.')
+    st.stop()
+
+
+def cargar_datos_disco():
+    raw = nube(KEY_PATH.read_text())['datos']
+    if not raw:
+        raise ValueError('Sin respaldo')
+    return json.loads(raw)
+
+
+def fecha_lima():
+    return datetime.now(timezone(timedelta(hours=-5))).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def persistir(data, revision, foto=None, nombre=''):
+    anterior = cargar_datos_disco()
+    if anterior.get('_revision', 0) != revision:
+        return False
+    nuevo = copy.deepcopy(data)
+    nuevo['_revision'] = revision + 1
+    cambios = []
+    for n in dict.fromkeys([*anterior['medidores'], *nuevo['medidores']]):
+        antes = anterior['medidores'].get(n, {})
+        despues = nuevo['medidores'].get(n, {})
+        if antes != despues:
+            for k in sorted(set(antes)|set(despues)):
+                if antes.get(k) != despues.get(k):
+                    cambio = 'clave renovada' if k == 'acceso' else f'{k} {antes.get(k)} → {despues.get(k)}'
+                    cambios.append(f'{n} · {cambio}')
+    for k in ('periodo','precio_unitario','periodo_habilitado','cargos_fijos_globales','recibo'):
+        if anterior.get(k) != nuevo.get(k):
+            cambios.append(f'{k} {anterior.get(k)} → {nuevo.get(k)}')
+    evento = {'Fecha Lima':fecha_lima(),'Usuario':('Vecino · '+nombre) if nombre else 'Administración',
+              'Periodo':nuevo['periodo'],'Cambio':' / '.join(cambios) or 'Orden de filas o actualización del registro', 'Versión':revision+1}
+    nuevo['registro'] = (anterior.get('registro', []) + [evento])[-500:]
+    ruta = None
+    try:
         if foto is not None:
             os.makedirs(FOTOS_DIR, exist_ok=True)
-            base = re.sub(r"[^\w-]", "_", f"{nombre}_{data['periodo']}")[:65]
-            ruta = os.path.join(FOTOS_DIR, f"{base}_{uuid.uuid4().hex}.jpg")
-            foto.save(ruta, "JPEG")
-        os.replace(tmp, DB_FILE)
-        tmp = ruta = None
-        return True
+            base = re.sub(r'[^a-zA-Z0-9_-]', '_', nombre+'_'+data['periodo'])[:65]
+            ruta = Path(FOTOS_DIR) / f'{base}_{uuid.uuid4().hex}.jpg'
+            foto.save(ruta, 'JPEG')
+        ok = nube(KEY_PATH.read_text(), revision, nuevo)['ok']
+        if ok:
+            ruta = None
+        return ok
     finally:
-        db.close()
-        for path in (tmp, ruta):
-            if path and os.path.exists(path):
-                os.remove(path)
+        if ruta:
+            ruta.unlink(missing_ok=True)
+
+
+iniciar_base()
 
 
 def guardar_datos_disco(data, foto=None, nombre=""):
@@ -202,7 +250,7 @@ def editar_campo(original, ruta, previo, valor, ciclo):
 try:
     datos_actuales = cargar_datos_disco()
 except (OSError, ValueError):
-    st.error("No se pudo leer la configuración. Revisa luz_config_actual.json.")
+    st.error("No se pudo leer Supabase. Vuelve a intentar sin modificar los datos.")
     st.stop()
 
 ss = st.session_state
