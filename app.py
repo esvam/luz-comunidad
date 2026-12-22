@@ -108,9 +108,12 @@ import io
 KEY_PATH = Path('.luz_private_key')
 
 
-def nube(llave, base=None, datos=None):
+def nube(llave, base=None, datos=None, copias=False):
     args = dict(llave=llave, base=base, contenido=None if datos is None else json.dumps(datos, ensure_ascii=False, allow_nan=False))
-    req = urllib.request.Request('https://rnhqkzptspazutcolebs.supabase.co/rest/v1/rpc/luz_estado',
+    recurso = 'luz_copias' if copias else 'luz_estado'
+    if copias:
+        args = dict(llave=llave, numero=base)
+    req = urllib.request.Request('https://rnhqkzptspazutcolebs.supabase.co/rest/v1/rpc/'+recurso,
         data=json.dumps(args).encode(), headers={'Content-Type':'application/json', 'apikey':'sb_publishable_FJhaEvArgMNdSkjPoNggqg_WFxKgAjO'})
     try:
         with urllib.request.urlopen(req, timeout=15) as response:
@@ -121,6 +124,17 @@ def nube(llave, base=None, datos=None):
 
 def iniciar_base():
     if KEY_PATH.exists():
+        return
+    # Permite reconexión tras un reinicio si el propietario configuró un secreto persistente.
+    try:
+        configurada = st.secrets.get('LUZ_ADMIN_PASSWORD')
+    except FileNotFoundError:
+        configurada = None
+    if configurada and verificar_clave(configurada):
+        llave = hashlib.pbkdf2_hmac('sha256', configurada.encode(), b'luz-rnhqkzptspazutcolebs-v1', 900000).hex()
+        with tempfile.NamedTemporaryFile(mode='w', dir='.', delete=False) as archivo:
+            archivo.write(llave)
+        os.replace(archivo.name, KEY_PATH)
         return
     st.title('Luz · Conexión administrativa')
     st.info('Tras un reinicio del servidor, la administración debe reconectar el almacenamiento una vez.')
@@ -170,6 +184,8 @@ def persistir(data, revision, foto=None, nombre=''):
     nuevo = copy.deepcopy(data)
     nuevo['_revision'] = revision + 1
     cambios = []
+    if '_origen_restauracion' in nuevo:
+        cambios.append('Restauración de versión '+str(nuevo.pop('_origen_restauracion')))
     for n in dict.fromkeys([*anterior['medidores'], *nuevo['medidores']]):
         antes = anterior['medidores'].get(n, {})
         despues = nuevo['medidores'].get(n, {})
@@ -673,6 +689,34 @@ else:
             st.success(f'Supabase · versión {revision} · {len(med)} medidores')
             st.caption('Se conserva una versión privada por guardado. El archivo incluye los cierres, movimientos y hasta 500 cambios recientes. Las fotos se guardan por separado.')
             st.download_button('Descargar respaldo JSON',json.dumps(d,ensure_ascii=False,indent=2).encode(),file_name=f'luz_v{revision}.json',mime='application/json', on_click='ignore')
+            st.subheader('Versiones anteriores')
+            st.caption('Vista previa sin cambios. Una restauración crea una versión nueva, cierra el portal y conserva solo los accesos vigentes de medidores coincidentes.')
+            try:
+                opciones_copia = {r['rev']: r for r in nube(KEY_PATH.read_text(),copias=True) if r['rev'] < revision}
+                if opciones_copia:
+                    elegida=st.selectbox('Versión para revisar',list(opciones_copia),format_func=lambda i: f"v{i} · {opciones_copia[i]['periodo']} · {opciones_copia[i]['fecha']} Lima")
+                    anterior=json.loads(nube(KEY_PATH.read_text(),base=elegida,copias=True)['datos'])
+                    st.caption(f"Vista previa · {anterior['periodo']} · {len(anterior['medidores'])} medidores")
+                    st.dataframe(pd.DataFrame(list(movimientos(anterior).values())),hide_index=True,use_container_width=True)
+                    st.download_button('Descargar esta versión',json.dumps(anterior,ensure_ascii=False,indent=2).encode(),file_name=f'luz_v{elegida}.json',mime='application/json',on_click='ignore')
+                    with st.form(f'restaurar_{revision}_{elegida}'):
+                        confirmar=st.text_input(f'Para restaurar, escribe RESTAURAR {elegida}')
+                        if st.form_submit_button('Restaurar como nueva versión'):
+                            if confirmar.strip()!=f'RESTAURAR {elegida}':
+                                st.error('No se ha restaurado ninguna versión.')
+                            else:
+                                anterior['periodo_habilitado']=False
+                                for n,m in anterior['medidores'].items():
+                                    m.pop('acceso',None)
+                                    if med.get(n,{}).get('acceso'):
+                                        m['acceso']=med[n]['acceso']
+                                anterior['_origen_restauracion']=elegida
+                                aplicar(anterior)
+                else:
+                    st.caption('La próxima edición generará otra versión.')
+            except (OSError, ValueError, KeyError, TypeError):
+                st.warning('No se pudo abrir la vista previa. El estado actual se mantiene.')
+            st.subheader('Actividad reciente')
             if d.get('registro'):
                 st.dataframe(pd.DataFrame(d['registro'][::-1]),hide_index=True,use_container_width=True)
             else:
