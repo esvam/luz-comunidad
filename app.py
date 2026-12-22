@@ -2,23 +2,32 @@ import os
 import json
 import pandas as pd
 import streamlit as st
-import google.generativeai as genai
-from PIL import Image
+import copy
+import math
+import re
+import tempfile
+import uuid
+import sqlite3
+from PIL import Image, ImageOps
 
+st.set_page_config(page_title="Sistema de Luz - Comunidad con IA", layout="wide")
 DB_FILE = "luz_config_actual.json"
 FOTOS_DIR = "fotos_medidores"
 
-if not os.path.exists(FOTOS_DIR):
-    os.makedirs(FOTOS_DIR)
 
-# ==========================================
-# CONFIGURACIÓN DE IA (GEMINI) Y ADMIN
-# ==========================================
-ADMIN_PASSWORD = "admin123_luz"
+def config(key):
+    if os.getenv(key):
+        return os.getenv(key)
+    try:
+        return st.secrets.get(key)
+    except FileNotFoundError:
+        return None
 
-GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY", "TU_API_KEY_AQUI")
-if GEMINI_API_KEY != "TU_API_KEY_AQUI":
-    genai.configure(api_key=GEMINI_API_KEY)
+
+ADMIN_PASSWORD = config("ADMIN_PASSWORD")
+GEMINI_API_KEY = config("GEMINI_API_KEY")
+GEMINI_MODEL = config("GEMINI_MODEL")
+
 
 def cargar_datos_disco():
     if os.path.exists(DB_FILE):
@@ -46,32 +55,110 @@ def cargar_datos_disco():
         }
     }
 
-def guardar_datos_disco(data):
-    with open(DB_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=4, ensure_ascii=False)
+def persistir(data, revision, foto=None, nombre=""):
+    # Serializa las escrituras de procesos que comparten el mismo disco.
+    db = sqlite3.connect(DB_FILE + ".lock")
+    tmp = ruta = None
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        if cargar_datos_disco().get("_revision", 0) != revision:
+            return False
+        nuevo = dict(data, _revision=revision + 1)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=".", delete=False) as f:
+            tmp = f.name
+            json.dump(nuevo, f, indent=4, ensure_ascii=False, allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        if foto is not None:
+            os.makedirs(FOTOS_DIR, exist_ok=True)
+            base = re.sub(r"[^\w-]", "_", f"{nombre}_{data['periodo']}")[:65]
+            ruta = os.path.join(FOTOS_DIR, f"{base}_{uuid.uuid4().hex}.jpg")
+            foto.save(ruta, "JPEG")
+        os.replace(tmp, DB_FILE)
+        tmp = ruta = None
+        return True
+    finally:
+        db.close()
+        for path in (tmp, ruta):
+            if path and os.path.exists(path):
+                os.remove(path)
 
-st.set_page_config(page_title="Sistema de Luz - Comunidad con IA", layout="wide")
 
-if "datos_app" not in st.session_state:
-    st.session_state.datos_app = cargar_datos_disco()
+def guardar_datos_disco(data, foto=None, nombre=""):
+    try:
+        ok = persistir(data, st.session_state.revision, foto, nombre)
+    except (OSError, ValueError, sqlite3.Error):
+        st.error("No se pudo guardar. Revisa el archivo y los permisos del servidor.")
+        st.stop()
+    if not ok:
+        st.error("Otra sesión guardó cambios. Recarga la página y revisa los datos antes de confirmar.")
+        st.stop()
+    st.session_state.revision += 1
+    st.session_state.aviso = "Cambios guardados."
 
-if "historial_undo" not in st.session_state:
-    st.session_state.historial_undo = []
 
-if "historial_redo" not in st.session_state:
-    st.session_state.historial_redo = []
+def hay_participantes(data):
+    return any(k != "AGUA" and v["tipo"] > 0 for k, v in data["medidores"].items())
 
-if "admin_autenticado" not in st.session_state:
-    st.session_state.admin_autenticado = False
 
-def registrar_estado():
-    import copy
-    st.session_state.historial_undo.append(copy.deepcopy(st.session_state.datos_app))
-    st.session_state.historial_redo.clear()
+def validar_reparto(data):
+    if not hay_participantes(data):
+        st.error("Debe quedar al menos un participante en el reparto.")
+        st.stop()
 
-datos_actuales = st.session_state.datos_app
+
+def editar_campo(original, ruta, previo, valor, ciclo):
+    nuevo = copy.deepcopy(original)
+    nodo = nuevo
+    for k in ruta[:-1]:
+        nodo = nodo[k]
+    k = ruta[-1]
+    if original["periodo"] != ciclo or nodo.get(k, 0) not in (previo, valor):
+        raise ValueError("Otra sesión modificó el periodo o este dato. Revisa el valor guardado.")
+    if valor is None or (isinstance(valor, float) and not math.isfinite(valor)):
+        raise ValueError("El campo necesita un valor válido.")
+    if k == "periodo" and not valor.strip():
+        raise ValueError("El periodo no puede quedar vacío.")
+    nodo[k] = valor
+    if ruta[0] == "medidores":
+        if (nodo["actual"] or nodo.get("lectura_guardada")) and nodo["actual"] < nodo["anterior"]:
+            raise ValueError("La lectura actual debe ser mayor o igual a la anterior. Actualiza primero la actual.")
+        if not hay_participantes(nuevo):
+            raise ValueError("Debe quedar un participante en el reparto.")
+    return nuevo
+
+
+try:
+    datos_actuales = cargar_datos_disco()
+except (OSError, ValueError):
+    st.error("No se pudo leer la configuración. Revisa luz_config_actual.json.")
+    st.stop()
+
+ss = st.session_state
+ss.setdefault("admin_autenticado", False)
+ss.setdefault("historial_undo", [])
+ss.setdefault("historial_redo", [])
+ss.setdefault("generacion", 0)
+if "error_edicion" in ss:
+    st.error(ss.pop("error_edicion"))
+revision = datos_actuales.get("_revision", 0)
+if ss.get("revision") != revision:
+    ss.revision = revision
+    ss.generacion += 1
+    ss.historial_undo.clear()
+    ss.historial_redo.clear()
+    if "version_vista" in ss:
+        st.warning("Otra sesión actualizó los datos. Revisa los valores y vuelve a confirmar.")
+        ss.version_vista = revision
+        st.button("Actualizar pantalla")
+        st.stop()
+ss.version_vista = revision
+if "aviso" in ss:
+    st.success(ss.pop("aviso"))
+
 
 for m_name, m_vals in datos_actuales["medidores"].items():
+    m_vals.setdefault("mant_com", 0.0)
     if "lectura_guardada" not in m_vals:
         m_vals["lectura_guardada"] = False
 if "periodo_habilitado" not in datos_actuales:
@@ -82,13 +169,13 @@ def calcular_resultados_comunidad(state_data):
     precio_u = state_data["precio_unitario"]
     cargos = state_data["cargos_fijos_globales"]
     medidores = state_data["medidores"]
-    
+
     agua_kwh_diff = 0.0
     if "AGUA" in medidores:
         agua_vals = medidores["AGUA"]
         agua_kwh_diff = max(0.0, agua_vals["actual"] - agua_vals["anterior"])
     agua_monto_total = agua_kwh_diff * precio_u
-    
+
     suma_tipos_activos = sum(int(m["tipo"]) for name, m in medidores.items() if name != "AGUA")
     if suma_tipos_activos == 0:
         suma_tipos_activos = 1
@@ -98,7 +185,7 @@ def calcular_resultados_comunidad(state_data):
         dif = max(0.0, vals["actual"] - vals["anterior"])
         consumo_soles = dif * precio_u
         tipo_val = int(vals["tipo"])
-        
+
         if tipo_val == 0 or nombre == "AGUA":
             cf_val = mant_val = ap_val = er_val = afianza_val = agua_val = 0.0
         else:
@@ -117,17 +204,17 @@ def calcular_resultados_comunidad(state_data):
             subtotal = consumo_soles + cf_val + mant_val + ap_val + er_val + agua_val + afianza_val
             igv = subtotal * 0.18
             total_final = subtotal + igv + vals["mant_com"]
-        
+
         resultados.append({
             "Medidor": nombre,
-            "Diferencia kW": round(dif, 2),
-            "Consumo ($)": round(consumo_soles, 2),
+            "Diferencia kWh": round(dif, 2),
+            "Consumo (S/)": round(consumo_soles, 2),
             "Subtotal": round(subtotal, 2),
             "TOTAL": round(total_final, 2),
             "Detalle_Completo": {
                 "Lectura Anterior": vals["anterior"],
                 "Lectura Actual": vals["actual"],
-                "Diferencia kW": round(dif, 2),
+                "Diferencia kWh": round(dif, 2),
                 "Costo Consumo": round(consumo_soles, 2),
                 "Cargo Fijo (CF)": round(cf_val, 2),
                 "Mantenimiento": round(mant_val, 2),
@@ -146,16 +233,17 @@ def calcular_resultados_comunidad(state_data):
 # Función de IA para extraer número con Gemini
 def extraer_lectura_con_ia(imagen_pil):
     try:
-        model = genai.GenerativeModel('gemini-1.5-flash')
+        from google import genai
+        client = genai.Client(api_key=GEMINI_API_KEY)
         prompt = "Analiza esta foto de un medidor eléctrico y extrae únicamente el número que marca el contador (incluyendo decimales si los hubiera). Responde solo con el número en formato decimal (ejemplo: 3543.50), sin texto adicional."
-        response = model.generate_content([prompt, imagen_pil])
+        response = client.models.generate_content(model=GEMINI_MODEL, contents=[prompt, imagen_pil])
         texto_limpio = response.text.strip().replace(",", ".")
         import re
-        match = re.search(r'\d+(\.\d+)?', texto_limpio)
-        if match:
+        match = re.fullmatch(r'\d+(\.\d+)?', texto_limpio)
+        if match and math.isfinite(float(match.group())):
             return float(match.group())
         return None
-    except Exception as e:
+    except Exception:
         return None
 
 # ==========================================
@@ -171,94 +259,94 @@ modo = st.sidebar.radio("Seleccione la sección:", ["🏠 Portal del Vecino con 
 if modo == "🏠 Portal del Vecino con IA":
     st.title("🤖 Portal de Lectura Inteligente - Vecinos")
     st.markdown(f"**Periodo Actual:** `{datos_actuales.get('periodo', 'MES ACTUAL')}`")
-    
+
     if not datos_actuales.get("periodo_habilitado", False):
         st.warning("⏳ El periodo actual **aún no ha sido habilitado** por la administración. Por favor espere a que se habiliten los registros.")
     else:
         st.success("🟢 El periodo de registro se encuentra **Habilitado**. Toma una foto de tu medidor o ingresa tu número.")
-        
+
         lista_usuarios = [k for k, v in datos_actuales["medidores"].items() if v["tipo"] > 0 or k == "AGUA"]
-        
+
         query_params = st.query_params
         vecino_url = query_params.get("vecino", None)
-        
+
         if vecino_url and vecino_url in lista_usuarios:
             vecino_seleccionado = vecino_url
             st.info(f"👤 Medidor asignado: **{vecino_seleccionado}**")
         else:
             vecino_seleccionado = st.selectbox("👤 Seleccione su Medidor / Nombre:", lista_usuarios)
-        
+
         if vecino_seleccionado:
             info_actual = datos_actuales["medidores"][vecino_seleccionado]
             lectura_anterior = float(info_actual['anterior'])
-            
+
             st.markdown("---")
             st.markdown("### 📸 Subir o Tomar Foto del Medidor (IA)")
-            foto_medidor = st.file_uploader("Sube una foto clara de tu medidor eléctrico:", type=["jpg", "jpeg", "png"])
-            
-            lectura_detectada = None
+            clave = f"{revision}_{vecino_seleccionado}"
+            foto_medidor = st.file_uploader("Foto opcional", type=["jpg", "jpeg", "png"], key="foto_"+clave)
+            imagen = None
             if foto_medidor is not None:
-                imagen = Image.open(foto_medidor)
+                try:
+                    with Image.open(foto_medidor) as original:
+                        if original.width * original.height > 30000000:
+                            raise ValueError
+                        imagen = ImageOps.exif_transpose(original).convert("RGB")
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    st.error("Imagen inválida o demasiado grande. Retírala o prueba otra.")
+                    st.stop()
                 st.image(imagen, caption="Foto de tu medidor", width=300)
-                
-                periodo_str = datos_actuales.get("periodo", "MES").replace(" ", "_")
-                nombre_archivo_foto = f"{vecino_seleccionado}_{periodo_str}.jpg"
-                ruta_foto = os.path.join(FOTOS_DIR, nombre_archivo_foto)
-                imagen.save(ruta_foto)
-                
-                if GEMINI_API_KEY == "TU_API_KEY_AQUI":
-                    st.error("⚠️ La API Key de Gemini no está configurada. Ingrese el valor manualmente abajo.")
+                if not GEMINI_API_KEY or not GEMINI_MODEL:
+                    st.error("⚠️ Configura GEMINI_API_KEY y GEMINI_MODEL para usar IA. Ingrese el valor manualmente abajo.")
                 else:
                     if st.button("✨ Extraer número con Inteligencia Artificial"):
                         with st.spinner("Leyendo medidor con IA..."):
                             lectura_ia = extraer_lectura_con_ia(imagen)
                             if lectura_ia is not None:
                                 st.success(f"¡IA detectó la lectura: **{lectura_ia}**!")
-                                lectura_detectada = lectura_ia
+                                ss["valor_"+clave] = lectura_ia
                             else:
                                 st.error("No se pudo leer claramente el número. Por favor ingrésalo manualmente.")
 
             st.markdown("### 🔢 Confirmación de Lectura")
             with st.form("form_lectura_vecino"):
-                valor_inicial = lectura_detectada if lectura_detectada is not None else None
-                
+
                 nueva_lectura = st.number_input(
-                    "Confirme o ingrese su Lectura Actual (kWh):", 
-                    value=valor_inicial, 
-                    format="%.2f", 
+                    "Confirme o ingrese su Lectura Actual (kWh):",
+                    value=None, key="valor_"+clave,
+                    format="%.2f",
                     placeholder="Ej: 3543.50"
                 )
                 btn_guardar_lectura = st.form_submit_button("✅ Confirmar y Ver mi Total a Pagar")
-                
+
                 if btn_guardar_lectura:
-                    if nueva_lectura is None:
+                    if nueva_lectura is None or not math.isfinite(nueva_lectura):
                         st.error("❌ Por favor ingrese o confirme un número válido.")
                         st.stop()
-                    elif nueva_lectura <= lectura_anterior:
-                        datos_actuales["medidores"][vecino_seleccionado]["lectura_guardada"] = False
-                        guardar_datos_disco(datos_actuales)
-                        st.error(f"❌ Error de validación: Su lectura actual debe ser mayor a su lectura anterior ({lectura_anterior} kWh).")
+                    elif nueva_lectura < lectura_anterior:
+                        st.error(f"❌ Error de validación: Su lectura actual debe ser mayor o igual a su lectura anterior ({lectura_anterior} kWh).")
                         st.stop()
                     else:
-                        registrar_estado()
-                        datos_actuales["medidores"][vecino_seleccionado]["actual"] = float(nueva_lectura)
-                        datos_actuales["medidores"][vecino_seleccionado]["lectura_guardada"] = True
-                        guardar_datos_disco(datos_actuales)
-                        st.success("¡Lectura confirmada y registrada con éxito!")
-
+                        info_actual.update(actual=float(nueva_lectura), lectura_guardada=True)
+                        guardar_datos_disco(datos_actuales, imagen, vecino_seleccionado)
+                        ss.historial_undo.clear()
+                        ss.historial_redo.clear()
+                        st.rerun()
             lectura_actual_guardada = float(info_actual["actual"])
-            if info_actual.get("lectura_guardada", False) and lectura_actual_guardada > lectura_anterior:
+            if info_actual.get("lectura_guardada", False) and lectura_actual_guardada >= lectura_anterior:
                 resultados_calculados = calcular_resultados_comunidad(datos_actuales)
                 datos_vecino = next((item for item in resultados_calculados if item["Medidor"] == vecino_seleccionado), None)
-                
+
                 if datos_vecino:
                     st.markdown("---")
                     st.markdown("### 💰 Su Resumen de Pago del Mes")
                     # Muestra limpia solo con el monto total exacto
-                    st.metric(label=f"Total a Pagar ({datos_actuales.get('periodo', 'MES')})", value=f"$ {datos_vecino['TOTAL']:,.2f}")
+                    if vecino_seleccionado != "AGUA" and not datos_actuales["medidores"].get("AGUA", {}).get("lectura_guardada", True):
+                        st.warning("Monto provisional hasta confirmar el medidor de agua.")
+                    titulo = "Consumo a repartir" if vecino_seleccionado == "AGUA" else "Total a pagar"
+                    st.metric(label=f"{titulo} ({datos_actuales.get('periodo', 'MES')})", value=f"S/ {datos_vecino['TOTAL']:,.2f}")
                     st.success("🎉 ¡Todo listo! Ya quedó registrado su consumo para este periodo. Gracias por su puntualidad.")
             else:
-                st.warning("⚠️ Sube tu foto y confirma tu lectura actual para visualizar tu total a pagar.")
+                st.warning("⚠️ Confirma tu lectura actual para visualizar tu total a pagar.")
 
 
 # ==========================================
@@ -266,13 +354,16 @@ if modo == "🏠 Portal del Vecino con IA":
 # ==========================================
 else:
     st.title("🔐 Panel de Administración - Acceso Restringido")
-    
+
+    if not ADMIN_PASSWORD:
+        st.error("Configura ADMIN_PASSWORD en el servidor para activar la administración.")
+        st.stop()
     if not st.session_state.admin_autenticado:
         st.warning("Esta sección está protegida. Por favor ingresa tu contraseña de administrador.")
         with st.form("form_login_admin"):
             password_ingresada = st.text_input("Contraseña de Administrador:", type="password")
             btn_login = st.form_submit_button("Ingresar al Panel")
-            
+
             if btn_login:
                 if password_ingresada == ADMIN_PASSWORD:
                     st.session_state.admin_autenticado = True
@@ -285,72 +376,138 @@ else:
             st.session_state.admin_autenticado = False
             st.rerun()
 
-        col_ctrl1, col_ctrl2, col_ctrl3, col_ctrl4 = st.columns([1, 1, 2, 2])
+        def aplicar(nuevo):
+            guardar_datos_disco(nuevo)
+            ss.generacion += 1
+            ss.historial_undo.append(copy.deepcopy(datos_actuales))
+            ss.historial_redo.clear()
+            st.rerun()
 
-        with col_ctrl1:
-            if st.button("↩️ Deshacer", use_container_width=True):
-                if st.session_state.historial_undo:
-                    import copy
-                    st.session_state.historial_redo.append(copy.deepcopy(st.session_state.datos_app))
-                    st.session_state.datos_app = st.session_state.historial_undo.pop()
-                    st.rerun()
-
-        with col_ctrl2:
-            if st.button("🔁 Rehacer", use_container_width=True):
-                if st.session_state.historial_redo:
-                    import copy
-                    st.session_state.historial_undo.append(copy.deepcopy(st.session_state.datos_app))
-                    st.session_state.datos_app = st.session_state.historial_redo.pop()
-                    st.rerun()
-
-        with col_ctrl3:
-            if st.button("🔄 Pasar Actual ➔ Anterior (Nuevo Mes)", use_container_width=True):
-                registrar_estado()
-                for nombre, vals in st.session_state.datos_app["medidores"].items():
-                    if vals["actual"] > 0:
-                        vals["anterior"] = vals["actual"]
-                    vals["actual"] = 0.0
-                    vals["lectura_guardada"] = False
-                st.session_state.datos_app["periodo_habilitado"] = False
-                guardar_datos_disco(st.session_state.datos_app)
-                st.success("¡Nuevo ciclo iniciado! Se pasaron las lecturas actuales a anteriores y se bloqueó el acceso.")
+        for col, etiqueta, origen, destino in zip(
+            st.columns(2), ["Deshacer", "Rehacer"],
+            [ss.historial_undo, ss.historial_redo], [ss.historial_redo, ss.historial_undo]
+        ):
+            if col.button(etiqueta, disabled=not origen) and origen:
+                guardar_datos_disco(origen[-1])
+                ss.generacion += 1
+                destino.append(datos_actuales)
+                origen.pop()
                 st.rerun()
 
-        with col_ctrl4:
-            if st.button("💾 Guardar Cambios en Disco", use_container_width=True):
-                guardar_datos_disco(st.session_state.datos_app)
-                st.success("¡Guardado permanente exitoso!")
+        st.caption("Cada cambio válido se guarda y recalcula al pulsar Enter o salir de la celda. Para agregar una fila, empieza por el nombre.")
+        with st.form("nuevo_mes", clear_on_submit=True):
+            mes = st.text_input("Nombre del nuevo periodo").strip()
+            if st.form_submit_button("Pasar actuales a anteriores y cerrar el portal"):
+                if not mes or mes.casefold() == datos_actuales["periodo"].strip().casefold():
+                    st.error("Indica un periodo nuevo.")
+                    st.stop()
+                nuevo = copy.deepcopy(datos_actuales)
+                nuevo.update(periodo=mes, periodo_habilitado=False)
+                for m in nuevo["medidores"].values():
+                    m.update(anterior=max(m["actual"], m["anterior"]), actual=0.0, lectura_guardada=False)
+                aplicar(nuevo)
 
-        st.markdown("---")
+        # Cada evento trae solo el campo editado y el valor que vio el usuario.
+        def guardar_campo(clave, ruta, previo, ciclo):
+            estado = st.session_state
+            if not estado.admin_autenticado:
+                return
+            valor = estado[clave]
+            estado.pop("aviso", None)
+            try:
+                for intento in range(3):
+                    original = cargar_datos_disco()
+                    # Dos eventos rápidos pueden traer el mismo valor inicial.
+                    ultimo = estado.get("ultima_edicion")
+                    if ultimo and ultimo[:2] == (clave, original.get("_revision", 0)):
+                        previo = ultimo[2]
+                    nuevo = editar_campo(original, ruta, previo, valor, ciclo)
+                    if nuevo == original:
+                        return
+                    rev = original.get("_revision", 0)
+                    if persistir(nuevo, rev):
+                        if rev != estado.revision:
+                            estado.historial_undo.clear()
+                            estado.generacion += 1
+                        estado.historial_undo.append(original)
+                        estado.historial_redo.clear()
+                        estado.revision = rev + 1
+                        estado.ultima_edicion = (clave, rev + 1, valor)
+                        estado.aviso = f"Guardado · {' / '.join(ruta[1:] or ruta)} = {valor}"
+                        return
+                raise ValueError("Hubo varios cambios simultáneos.")
+            except (ValueError, KeyError, OSError, sqlite3.Error) as exc:
+                estado.generacion += 1
+                estado.error_edicion = f"No se guardó {' / '.join(ruta)} = {valor}. {exc}"
 
-        col_p1, col_p2 = st.columns(2)
-        with col_p1:
-            periodo_nombre = st.text_input("Periodo / Mes del Reporte", value=datos_actuales.get("periodo", "MES ACTUAL"))
-        with col_p2:
-            precio_unitario = st.number_input("Precio Unitario por kW ($)", value=float(datos_actuales["precio_unitario"]), format="%.4f")
 
-        st.markdown("### ⚙️ Cargos Fijos Globales y Control de Acceso")
-        cf_cols = st.columns(5)
-        cargos_actualizados = {}
-        keys_cf = ["CF", "MANT", "AP", "ER", "Afianza"]
-        for i, k in enumerate(keys_cf):
-            with cf_cols[i]:
-                cargos_actualizados[k] = st.number_input(k, value=float(datos_actuales["cargos_fijos_globales"].get(k, 0)), format="%.4f")
+        def campo(col, etiqueta, ruta, valor, **opciones):
+            clave = f"campo_{ss.generacion}_{json.dumps(ruta)}"
+            ss.setdefault(clave, valor)
+            widget = (col.checkbox if isinstance(valor, bool) else
+                      col.text_input if isinstance(valor, str) else col.number_input)
+            widget(etiqueta, key=clave, on_change=guardar_campo,
+                   args=(clave, ruta, valor, datos_actuales["periodo"]), **opciones)
 
-        st.markdown("---")
-        
-        estado_actual_habilitacion = datos_actuales.get("periodo_habilitado", False)
-        nuevo_estado_habilitacion = st.toggle("📢 Habilitar el portal para que los vecinos ingresen sus lecturas del mes", value=estado_actual_habilitacion)
-        
-        datos_actuales["periodo_habilitado"] = nuevo_estado_habilitacion
-        datos_actuales["precio_unitario"] = precio_unitario
-        datos_actuales["periodo"] = periodo_nombre
-        datos_actuales["cargos_fijos_globales"] = cargos_actualizados
+        izq, der = st.columns(2)
+        campo(izq, "Periodo", ("periodo",), datos_actuales["periodo"])
+        campo(der, "Precio por kWh (S/)", ("precio_unitario",),
+              float(datos_actuales["precio_unitario"]), min_value=0.0, format="%.4f")
+        for col, k in zip(st.columns(5), ["CF", "MANT", "AP", "ER", "Afianza"]):
+            campo(col, k, ("cargos_fijos_globales", k),
+                  float(datos_actuales["cargos_fijos_globales"].get(k, 0)), format="%.4f")
+        campo(st, "Habilitar el portal", ("periodo_habilitado",), datos_actuales["periodo_habilitado"])
 
-        st.markdown("### 📊 Control General de Lecturas y Auditoría de Fotos")
-        
+        st.subheader("Lecturas")
+        medidores = datos_actuales["medidores"]
+        for nombre, fila in medidores.items():
+            cols = st.columns([1.5, 1, 2, 2, 1.6, 1.4])
+            cols[0].write(nombre)
+            for col, k, etiqueta in zip(cols[1:], ("tipo", "anterior", "actual", "mant_com", "lectura_guardada"),
+                                        ("Tipo", "Anterior", "Actual", "Mant. S/", "Confirmada")):
+                valor = fila[k]
+                opciones = {}
+                if k == "tipo":
+                    valor = int(valor)
+                    opciones = dict(min_value=0, step=1)
+                elif k != "lectura_guardada":
+                    valor = float(valor)
+                    opciones = dict(format="%.2f", step=0.01)
+                    if k != "mant_com":
+                        opciones["min_value"] = 0.0
+                campo(col, etiqueta, ("medidores", nombre, k), valor, **opciones)
+
+        with st.expander("Agregar, renombrar o eliminar medidores"):
+            with st.form(f"alta_{ss.generacion}"):
+                alta = st.text_input("Nuevo medidor").strip().upper()
+                tipo = st.number_input("Tipo inicial", min_value=0, value=1, step=1)
+                if st.form_submit_button("Agregar medidor"):
+                    if not alta or alta in medidores:
+                        st.error("Escribe un nombre nuevo y único.")
+                    else:
+                        nuevo = copy.deepcopy(datos_actuales)
+                        nuevo["medidores"][alta] = dict(tipo=tipo, anterior=0.0, actual=0.0,
+                                                       mant_com=0.0, lectura_guardada=False)
+                        aplicar(nuevo)
+            if medidores:
+                elegido = st.selectbox("Medidor existente", list(medidores))
+                destino = st.text_input("Nuevo nombre", key=f"nombre_{ss.generacion}").strip().upper()
+                if st.button("Renombrar"):
+                    if not destino or destino in medidores:
+                        st.error("Escribe un nombre nuevo y único.")
+                    else:
+                        nuevo = copy.deepcopy(datos_actuales)
+                        nuevo["medidores"][destino] = nuevo["medidores"].pop(elegido)
+                        validar_reparto(nuevo)
+                        aplicar(nuevo)
+                if st.checkbox(f"Confirmo eliminar {elegido}", key=f"baja_{ss.generacion}_{elegido}") and st.button("Eliminar"):
+                    nuevo = copy.deepcopy(datos_actuales)
+                    del nuevo["medidores"][elegido]
+                    validar_reparto(nuevo)
+                    aplicar(nuevo)
+
         if os.path.exists(FOTOS_DIR):
-            archivos_fotos = os.listdir(FOTOS_DIR)
+            archivos_fotos = sorted(f for f in os.listdir(FOTOS_DIR) if f.lower().endswith((".jpg", ".png", ".jpeg")))
             if archivos_fotos:
                 with st.expander(f"📁 Ver Registro de Fotos de Medidores ({len(archivos_fotos)} imágenes guardadas)"):
                     foto_seleccionada = st.selectbox("Seleccione una foto para auditar:", archivos_fotos)
@@ -360,35 +517,10 @@ else:
             else:
                 st.info("Aún no hay fotos registradas en este periodo.")
 
-        df_medidores = pd.DataFrame.from_dict(datos_actuales["medidores"], orient='index')
-        df_medidores.index.name = "MEDIDOR"
-        df_medidores.reset_index(inplace=True)
 
-        edited_df = st.data_editor(df_medidores, num_rows="dynamic", use_container_width=True, key="editor_admin")
+        st.subheader("Resumen del periodo guardado")
+        st.caption("AGUA es una referencia. Su consumo ya está distribuido entre los participantes.")
+        resumen = pd.DataFrame(calcular_resultados_comunidad(datos_actuales))
+        if not resumen.empty:
+            st.dataframe(resumen[["Medidor", "Diferencia kWh", "Consumo (S/)", "Subtotal", "TOTAL"]], use_container_width=True)
 
-        nuevos_medidores = {}
-        for _, row in edited_df.iterrows():
-            nombre = row["MEDIDOR"]
-            if pd.isna(nombre) or str(nombre).strip() == "":
-                continue
-            nombre_limpio = str(nombre).strip().upper()
-            flag_guardado = datos_actuales["medidores"].get(nombre_limpio, {}).get("lectura_guardada", False)
-            
-            nuevos_medidores[nombre_limpio] = {
-                "tipo": int(row["tipo"]) if not pd.isna(row["tipo"]) else 0,
-                "anterior": float(row["anterior"]) if not pd.isna(row["anterior"]) else 0.0,
-                "actual": float(row["actual"]) if not pd.isna(row["actual"]) else 0.0,
-                "lectura_guardada": flag_guardado,
-                "mant_com": float(row["mant_com"]) if not pd.isna(row["mant_com"]) else 0.0
-            }
-
-        st.session_state.datos_app["medidores"] = nuevos_medidores
-
-        if st.button("💾 Guardar y Aplicar Cambios Globales"):
-            guardar_datos_disco(st.session_state.datos_app)
-            st.success("¡Configuración actualizada con éxito!")
-
-        resultados_globales = calcular_resultados_comunidad(st.session_state.datos_app)
-        df_resumen = pd.DataFrame(resultados_globales)
-        st.markdown("### 📋 Resumen Global de Toda la Comunidad")
-        st.dataframe(df_resumen[["Medidor", "Diferencia kW", "Consumo ($)", "Subtotal", "TOTAL"]], use_container_width=True)
